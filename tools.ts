@@ -1,7 +1,7 @@
 /**
  * LLM-callable tools for the webdev workflow harness.
  */
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { exec as _exec, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -11,6 +11,20 @@ import { join, dirname } from "node:path";
 import { getProjectInfo, formatStackSummary, type ProjectInfo } from "./project";
 
 const execAsync = promisify(_exec);
+
+// ── Footer event bridge ────────────────────────────────────────────────────
+// Tools receive `ctx`, not `pi`, so they can't touch footer state directly.
+// They emit on the pi event bus; index.ts listens and updates the footer.
+export const EV_DEV_SERVER = "webdev-harness:dev-server";
+export const EV_CHECK_RESULT = "webdev-harness:check-result";
+
+function emitEvent(pi: ExtensionAPI, name: string, payload: unknown): void {
+  try {
+    (pi as any).events?.emit?.(name, payload);
+  } catch {
+    /* event bus unavailable — footer just won't update */
+  }
+}
 
 // ── Shared quality-check runner ────────────────────────────────────────────
 // Used by run_quality_pipeline (tool) and the /check, /review commands so the
@@ -239,7 +253,7 @@ export function getProjectContextTool() {
 
 // ── Tool: run_quality_pipeline ─────────────────────────────────────────────
 
-export function runQualityPipelineTool() {
+export function runQualityPipelineTool(pi: ExtensionAPI) {
   return {
     name: "run_quality_pipeline",
     label: "Run Quality Pipeline",
@@ -284,6 +298,11 @@ export function runQualityPipelineTool() {
       );
 
       const allPassed = results.every((r) => r.passed);
+      emitEvent(pi, EV_CHECK_RESULT, {
+        allPassed,
+        total: results.length,
+        failed: results.filter((r) => !r.passed).length,
+      });
       const summary = results
         .map((r) => {
           const icon = r.passed ? "✅" : "❌";
@@ -586,7 +605,7 @@ export function checkTailwindClassesTool() {
 
 // ── Tool: run_dev_server ───────────────────────────────────────────────────
 
-export function runDevServerTool() {
+export function runDevServerTool(pi: ExtensionAPI) {
   return {
     name: "run_dev_server",
     label: "Run Dev Server",
@@ -615,6 +634,7 @@ export function runDevServerTool() {
       const logFile = join(info.root, ".pi", "webdev-harness", "dev-server.log");
 
       const status = await findRunningPort(ports);
+      emitEvent(pi, EV_DEV_SERVER, { running: status.running, port: status.port });
 
       if (params.action === "check") {
         return status.running
@@ -674,6 +694,8 @@ export function runDevServerTool() {
         up = await findRunningPort(ports);
         if (up.running) break;
       }
+
+      emitEvent(pi, EV_DEV_SERVER, { running: up.running, port: up.port });
 
       if (up.running) {
         return {
@@ -908,8 +930,8 @@ export function organizeImportsTool() {
       ),
     }),
     async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext) {
-      const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
-      const { join, dirname } = await import("node:path");
+      const { existsSync, readFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
       const { execSync } = await import("node:child_process");
       const { getProjectInfo } = await import("./project");
 
@@ -1084,7 +1106,7 @@ export function organizeImportsTool() {
 
       // Build result
       const resultParts: string[] = [];
-      resultParts.push(`Scanned ${files.length} file(s). Found ${issues.length} issue(s).\n`);
+      resultParts.push(`Scanned ${files.length} file(s). Found ${issues.length} possibly-unused import(s) (heuristic — verify before removing).\n`);
 
       if (issues.length === 0) {
         resultParts.push("No import issues found.");
@@ -1105,35 +1127,37 @@ export function organizeImportsTool() {
           resultParts.push("");
         }
 
-        if (params.fix && issues.every((i) => i.type === "unused")) {
-          // Auto-fix: remove unused import lines
-          // Group issues by file
-          const fileIssueMap = new Map<string, Set<number>>();
-          for (const issue of issues) {
-            const lines = fileIssueMap.get(issue.file) ?? new Set();
-            lines.add(issue.line);
-            fileIssueMap.set(issue.file, lines);
-          }
-
-          for (const [file, linesToRemove] of fileIssueMap) {
-            const content = readFileSync(file, "utf-8");
-            const contentLines = content.split("\n");
-            const filtered = contentLines.filter(
-              (_, i) => !linesToRemove.has(i + 1)
-            );
-            writeFileSync(file, filtered.join("\n"), "utf-8");
-            fixed.push(file.replace(root, "").replace(/^\//, ""));
-          }
-
-          if (fixed.length > 0) {
+        if (params.fix) {
+          // Delegate to the project's eslint. It removes unused imports
+          // correctly — including a single unused name from a multi-import
+          // line and .svelte files — which a line-delete heuristic cannot do
+          // safely (it would drop sibling names that are still used).
+          const eslintBin = join(root, "node_modules", ".bin", "eslint");
+          if (!existsSync(eslintBin)) {
             resultParts.push(
-              `\nFixed ${fixed.length} file(s): ${fixed.join(", ")}`
+              "\n⚠️ Auto-fix skipped: no local eslint (node_modules/.bin/eslint). " +
+                "Reporting only — removing imports by line is unsafe. Use your " +
+                "editor's “Organize Imports” command instead.",
             );
+          } else {
+            const rels = files.map((f) => f.replace(root, "").replace(/^\//, ""));
+            onUpdate?.({ content: [{ type: "text", text: "Running eslint --fix..." }] });
+            try {
+              await execAsync(
+                `"${eslintBin}" --fix ${rels.map((r) => `"${r}"`).join(" ")}`,
+                { cwd: root, encoding: "utf-8", timeout: 120_000, maxBuffer: 10 * 1024 * 1024 },
+              );
+            } catch (e: any) {
+              // eslint exits non-zero when unfixable problems remain; its --fix
+              // edits are still written. Surface the remaining output, don't fail.
+              const out = ((e.stdout?.toString() ?? "") + (e.stderr?.toString() ?? "")).slice(-2000);
+              if (out) resultParts.push(`\neslint reported remaining issues:\n\`\`\`\n${out}\n\`\`\``);
+            }
+            fixed.push(...rels);
+            resultParts.push(`\n✅ Ran eslint --fix on ${rels.length} file(s).`);
           }
         } else if (issues.length > 0) {
-          resultParts.push(
-            "\nRun with `fix: true` to automatically remove unused imports."
-          );
+          resultParts.push("\nRun with `fix: true` to auto-fix via the project's eslint (if installed).");
         }
       }
 
@@ -1149,14 +1173,12 @@ function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-
 export function registerAllTools(pi: ExtensionAPI) {
   pi.registerTool(getProjectContextTool());
-  pi.registerTool(runQualityPipelineTool());
+  pi.registerTool(runQualityPipelineTool(pi));
   pi.registerTool(scaffoldSvelteComponentTool());
   pi.registerTool(checkTailwindClassesTool());
-  pi.registerTool(runDevServerTool());
+  pi.registerTool(runDevServerTool(pi));
   pi.registerTool(explainTypeErrorsTool());
   pi.registerTool(organizeImportsTool());
 }

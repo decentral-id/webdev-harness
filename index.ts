@@ -15,7 +15,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { registerAllTools, runChecks } from "./tools";
+import { registerAllTools, runChecks, EV_DEV_SERVER, EV_CHECK_RESULT } from "./tools";
 import {
   getProjectInfo,
   formatStackSummary,
@@ -263,6 +263,25 @@ export default function (pi: ExtensionAPI) {
 
   // ── Register Tools ─────────────────────────────────────────────────────
   registerAllTools(pi);
+
+  // ── Footer bridge: tools emit on the event bus; reflect into footer state ──
+  try {
+    (pi as any).events?.on?.(EV_DEV_SERVER, (d: any) => {
+      state.devServerRunning = !!d?.running;
+      state.devServerPort = d?.port || null;
+      refreshFooter();
+    });
+    (pi as any).events?.on?.(EV_CHECK_RESULT, (d: any) => {
+      state.lastCheckResult = {
+        allPassed: !!d?.allPassed,
+        total: d?.total ?? 0,
+        failed: d?.failed ?? 0,
+      };
+      refreshFooter();
+    });
+  } catch {
+    /* event bus unavailable — footer just won't auto-update from tools */
+  }
 
   // ═══════════════════════════════════════════════════════════════════════
   // Session Events
