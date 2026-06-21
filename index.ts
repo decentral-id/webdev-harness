@@ -167,7 +167,7 @@ function buildFooterLine(
 }
 
 /** Build the right-side footer segment: token usage + model + context %. */
-function buildModelLine(ctx: any, theme: { fg: (color: string, text: string) => string }, state: FooterState): string {
+function buildModelLine(ctx: any, theme: { fg: (color: string, text: string) => string }, state: FooterState, piApi: ExtensionAPI): string {
   const parts: string[] = [];
 
   const fmt = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`);
@@ -215,7 +215,7 @@ function buildModelLine(ctx: any, theme: { fg: (color: string, text: string) => 
       let tl = state.thinkingLevel;
       if (tl === "off" || !tl) {
         try {
-          const ctxTl = pi.getThinkingLevel();
+          const ctxTl = piApi.getThinkingLevel();
           if (ctxTl && ctxTl !== "off") tl = ctxTl;
         } catch {}
       }
@@ -343,7 +343,7 @@ export default function (pi: ExtensionAPI) {
             footerData.getExtensionStatuses?.() ?? new Map();
 
           const left = buildFooterLine(state, extStatuses, theme, width);
-          const right = buildModelLine(footerCtx, theme, state);
+          const right = buildModelLine(footerCtx, theme, state, pi);
 
           // Pad between left (project) and right (model/tokens)
           const leftW = visibleWidth(left);
@@ -700,7 +700,7 @@ export default function (pi: ExtensionAPI) {
 
       run("typecheck", info.typecheckCommand);
       run("lint", info.lintCommand);
-      run("format", `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte}" 2>/dev/null || echo "(no format check)"`);
+      run("format", `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte}"`);
 
       if (includeTests) {
         run("test", info.testCommand);
@@ -936,16 +936,21 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      // Pass the message as an argv element via pi.exec — no shell, so the
+      // commit message can't inject shell syntax (backticks, $(), quotes).
       try {
-        const result = execSync(
-          `git commit -m "${commitMsg.replace(/"/g, '\\"')}"`,
-          { cwd: info.root, encoding: "utf-8", timeout: 15000 },
-        ).trim();
-        ctx.ui.notify(`${ICONS.checkPass} Committed!\n${result}`, "info");
-        state.projectInfo = getProjectInfo(info.root);
-        refreshFooter();
+        const commit = await pi.exec("git", ["commit", "-m", commitMsg], {
+          cwd: info.root,
+        });
+        if (commit.code === 0) {
+          ctx.ui.notify(`${ICONS.checkPass} Committed!\n${(commit.stdout || "").trim()}`, "info");
+          state.projectInfo = getProjectInfo(info.root);
+          refreshFooter();
+        } else {
+          ctx.ui.notify(`Commit failed: ${(commit.stderr || commit.stdout || "").trim()}`, "error");
+        }
       } catch (e: any) {
-        ctx.ui.notify(`Commit failed: ${e.stderr || e.message}`, "error");
+        ctx.ui.notify(`Commit failed: ${e?.message ?? e}`, "error");
       }
     },
   });
@@ -977,7 +982,7 @@ export default function (pi: ExtensionAPI) {
         };
         run("typecheck", info.typecheckCommand);
         run("lint", info.lintCommand);
-        run("format", `${info.packageManager} run format --check 2>/dev/null || echo "(no format)"`);
+        run("format", `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte}"`);
 
         const allPassed = checks.every(c => c.passed);
         const failed = checks.filter(c => !c.passed).length;

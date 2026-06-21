@@ -119,7 +119,7 @@ export function runQualityPipelineTool() {
             command = info.lintCommand;
             break;
           case "format":
-            command = `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte,js}" 2>/dev/null || echo "No format check configured"`;
+            command = `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte,js}"`;
             break;
           case "test":
             command = info.testCommand;
@@ -364,6 +364,10 @@ export function checkTailwindClassesTool() {
       let customColors: string[] = [];
       let customScreens: string[] = [];
       let plugins: string[] = [];
+
+      // shadcn-svelte defines bg-card/bg-primary/etc. as CSS variables.
+      // Mark it present so those classes aren't flagged as errors.
+      if (info.stack.hasShadcn) plugins.push("shadcn");
 
       if (existsSync(configPath)) {
         try {
