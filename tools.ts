@@ -1,0 +1,1076 @@
+/**
+ * LLM-callable tools for the webdev workflow harness.
+ */
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { execSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { getProjectInfo, formatStackSummary, type ProjectInfo } from "./project";
+
+// ── Tool: get_project_context ──────────────────────────────────────────────
+
+export function getProjectContextTool() {
+  return {
+    name: "get_project_context",
+    label: "Get Project Context",
+    description:
+      "Read the project's AGENTS.md, CONTEXT.md, TODO.md, and README.md files, plus a stack summary. Use this at the start of any task to understand the project's conventions, architecture, and current status.",
+    parameters: Type.Object({}),
+    async execute(_toolCallId: string, _params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext) {
+      const info = getProjectInfo(ctx.cwd);
+      if (!info) {
+        return {
+          content: [{ type: "text" as const, text: "No project found (no package.json)." }],
+          details: {},
+        };
+      }
+
+      const sections: string[] = [];
+      sections.push(formatStackSummary(info));
+
+      if (info.contextFiles.agentsMd) {
+        sections.push("\n---\n## AGENTS.md\n" + info.contextFiles.agentsMd);
+      }
+      if (info.contextFiles.contextMd) {
+        sections.push("\n---\n## CONTEXT.md\n" + info.contextFiles.contextMd);
+      }
+      if (info.contextFiles.todoMd) {
+        sections.push("\n---\n## TODO.md\n" + info.contextFiles.todoMd);
+      }
+
+      return {
+        content: [{ type: "text" as const, text: sections.join("\n") }],
+        details: { info },
+      };
+    },
+  };
+}
+
+// ── Tool: run_quality_pipeline ─────────────────────────────────────────────
+
+export function runQualityPipelineTool() {
+  return {
+    name: "run_quality_pipeline",
+    label: "Run Quality Pipeline",
+    description:
+      "Run the project's quality checks: type checking, linting, formatting check, and optionally tests. Run this after making code changes to verify everything passes.",
+    parameters: Type.Object({
+      checks: Type.Optional(
+        Type.Array(Type.Union([
+          Type.Literal("typecheck"),
+          Type.Literal("lint"),
+          Type.Literal("format"),
+          Type.Literal("test"),
+        ]), {
+          description: "Which checks to run. Defaults to all except test.",
+        })
+      ),
+      includeTests: Type.Optional(
+        Type.Boolean({
+          description: "Also run the test suite. Default: false.",
+        })
+      ),
+    }),
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext) {
+      const info = getProjectInfo(ctx.cwd);
+      if (!info) {
+        return {
+          content: [{ type: "text" as const, text: "No project found." }],
+          details: {},
+        };
+      }
+
+      const checks = params.checks ?? ["typecheck", "lint", "format"];
+      const includeTests = params.includeTests ?? false;
+      const results: Array<{ check: string; passed: boolean; output: string; duration: number }> = [];
+
+      const runCommand = (label: string, command: string): { passed: boolean; output: string; duration: number } => {
+        const start = Date.now();
+        try {
+          const output = execSync(command, {
+            cwd: info.root,
+            encoding: "utf-8",
+            timeout: 120_000,
+            maxBuffer: 10 * 1024 * 1024,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          const duration = Date.now() - start;
+          return { passed: true, output: output.slice(-3000) || "(no output)", duration };
+        } catch (e: any) {
+          const duration = Date.now() - start;
+          const stderr = e.stderr?.toString() ?? "";
+          const stdout = e.stdout?.toString() ?? "";
+          return { passed: false, output: (stderr + stdout).slice(-5000) || e.message || "Unknown error", duration };
+        }
+      };
+
+      onUpdate?.({ content: [{ type: "text", text: "Running quality checks..." }] });
+
+      for (const check of checks) {
+        onUpdate?.({ content: [{ type: "text", text: `Running ${check}...` }] });
+
+        let command: string;
+        switch (check) {
+          case "typecheck":
+            command = info.typecheckCommand;
+            break;
+          case "lint":
+            command = info.lintCommand;
+            break;
+          case "format":
+            command = `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte,js}" 2>/dev/null || echo "No format check configured"`;
+            break;
+          case "test":
+            command = info.testCommand;
+            break;
+          default:
+            continue;
+        }
+
+        const result = runCommand(check, command);
+        results.push({ check, ...result });
+      }
+
+      if (includeTests && !checks.includes("test")) {
+        const result = runCommand("test", info.testCommand);
+        results.push({ check: "test", ...result });
+      }
+
+      const allPassed = results.every((r) => r.passed);
+      const summary = results
+        .map((r) => {
+          const icon = r.passed ? "✅" : "❌";
+          const ms = `${(r.duration / 1000).toFixed(1)}s`;
+          return `${icon} **${r.check}** (${ms})`;
+        })
+        .join("\n");
+
+      const details = results
+        .filter((r) => !r.passed)
+        .map((r) => `### ${r.check} output:\n\`\`\`\n${r.output}\n\`\`\``)
+        .join("\n\n");
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `${allPassed ? "✅ All checks passed!" : "❌ Some checks failed."}\n\n${summary}${details ? "\n\n" + details : ""}`,
+          },
+        ],
+        details: { allPassed, results },
+      };
+    },
+  };
+}
+
+// ── Tool: scaffold_svelte_component ────────────────────────────────────────
+
+export function scaffoldSvelteComponentTool() {
+  return {
+    name: "scaffold_svelte_component",
+    label: "Scaffold Svelte Component",
+    description:
+      "Create a new Svelte 5 component with proper TypeScript, Tailwind, and Svelte runes. Creates the file at the specified path.",
+    parameters: Type.Object({
+      name: Type.String({ description: "Component name in PascalCase (e.g., 'UserCard', 'NavBar')" }),
+      path: Type.String({
+        description: "Directory path relative to project root (e.g., 'src/lib/components')",
+      }),
+      type: Type.Optional(
+        Type.Union([
+          Type.Literal("component"),
+          Type.Literal("page"),
+          Type.Literal("layout"),
+        ], {
+          description: "Component type. Default: 'component'.",
+        })
+      ),
+      props: Type.Optional(
+        Type.Array(
+          Type.Object({
+            name: Type.String(),
+            type: Type.String({ description: "TypeScript type (e.g., 'string', 'number', 'User')" }),
+            optional: Type.Optional(Type.Boolean()),
+            default: Type.Optional(Type.String()),
+          }),
+          { description: "Props/interface for the component." }
+        )
+      ),
+      hasTailwind: Type.Optional(
+        Type.Boolean({ description: "Include Tailwind classes in the template. Default: auto-detect." })
+      ),
+    }),
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext) {
+      const info = getProjectInfo(ctx.cwd);
+      const useTailwind = params.hasTailwind ?? info?.stack.hasTailwind ?? true;
+      const componentType = params.type ?? "component";
+
+      const fullPath = join(info?.root ?? ctx.cwd, params.path, `${params.name}.svelte`);
+      const dir = dirname(fullPath);
+
+      if (existsSync(fullPath)) {
+        return {
+          content: [{ type: "text" as const, text: `Component already exists at: ${fullPath}` }],
+          details: {},
+        };
+      }
+
+      mkdirSync(dir, { recursive: true });
+
+      // Generate props interface
+      let propsBlock = "";
+      let propsDestructure = "";
+      if (params.props?.length > 0) {
+        const propLines = params.props.map((p: any) => {
+          const opt = p.optional ? "?" : "";
+          const def = p.default ? ` = ${p.default}` : "";
+          return `  ${p.name}${opt}: ${p.type}${def};`;
+        });
+        propsBlock = `\ninterface Props {\n${propLines.join("\n")}\n}\n\nlet { ${params.props.map((p: any) => `${p.name}${p.optional ? " = undefined" : ""}`).join(", ")} }: Props = $props();`;
+        propsDestructure = params.props.map((p: any) => p.name).join(", ");
+      }
+
+      // Generate the component
+      const scriptContent = `<script lang="ts">${propsBlock}
+</script>
+
+`;
+
+      let templateContent: string;
+      switch (componentType) {
+        case "page":
+          templateContent = `<svelte:head>
+  <title>${params.name}</title>
+</svelte:head>
+
+<div${useTailwind ? ' class="mx-auto max-w-4xl px-4 py-8"' : ""}>
+  <h1${useTailwind ? ' class="text-2xl font-bold"' : ""}>${params.name}</h1>
+</div>
+`;
+          break;
+        case "layout":
+          templateContent = `<div${useTailwind ? ' class="min-h-screen"' : ""}>
+  <main${useTailwind ? ' class="mx-auto max-w-5xl px-4 py-6"' : ""}>
+    {@render children?.()}
+  </main>
+</div>
+
+<script lang="ts">
+  let { children }: { children: import("svelte").Snippet } = $props();
+</script>
+`;
+          break;
+        default:
+          templateContent = `<div${useTailwind ? ' class="rounded-lg border bg-card p-4"' : ""}>
+  <h3${useTailwind ? ' class="text-lg font-semibold"' : ""}>${params.name}</h3>
+</div>
+`;
+      }
+
+      // For layout components, the script is after the template
+      let fileContent: string;
+      if (componentType === "layout") {
+        fileContent = templateContent;
+      } else {
+        fileContent = scriptContent + templateContent;
+      }
+
+      writeFileSync(fullPath, fileContent, "utf-8");
+
+      const relPath = fullPath.replace(info?.root ?? ctx.cwd, "").replace(/^\//, "");
+
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Created ${componentType} component: **${relPath}**\n\n\`\`\`svelte\n${fileContent}\`\`\``,
+          },
+        ],
+        details: { path: fullPath, relPath, type: componentType },
+      };
+    },
+  };
+}
+
+// ── Tool: check_tailwind_classes ───────────────────────────────────────────
+
+export function checkTailwindClassesTool() {
+  return {
+    name: "check_tailwind_classes",
+    label: "Check Tailwind Classes",
+    description:
+      "Check if Tailwind CSS classes are valid in the current project. Provide a list of classes to validate, or pass a file path to check all classes in a .svelte file.",
+    parameters: Type.Object({
+      classes: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "List of Tailwind class names to check (e.g., ['bg-red-500', 'flex', 'grid-cols-3'])",
+        })
+      ),
+      file: Type.Optional(
+        Type.String({
+          description: "Path to a .svelte or .tsx file to scan for Tailwind classes.",
+        })
+      ),
+    }),
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext) {
+      const info = getProjectInfo(ctx.cwd);
+      if (!info?.stack.hasTailwind) {
+        return {
+          content: [{ type: "text" as const, text: "This project doesn't use Tailwind CSS." }],
+          details: {},
+        };
+      }
+
+      let classesToCheck: string[] = [];
+
+      if (params.file) {
+        const filePath = join(info.root, params.file);
+        if (!existsSync(filePath)) {
+          return {
+            content: [{ type: "text" as const, text: `File not found: ${params.file}` }],
+            details: {},
+          };
+        }
+        const content = readFileSync(filePath, "utf-8");
+        // Extract class strings from Svelte/HTML/JSX
+        const classMatches = content.matchAll(/class(?:Name)?=["'{]([^"'}]+)["'}]/g);
+        for (const match of classMatches) {
+          classesToCheck.push(...match[1].split(/\s+/).filter(Boolean));
+        }
+        // Also catch Tailwind arbitrary values
+        const arbitraryMatches = content.matchAll(/class(?:Name)?=["'{]([^"'}]*\[[^\]]+\][^"']*)["'}]/g);
+        for (const match of arbitraryMatches) {
+          classesToCheck.push(...match[1].split(/\s+/).filter(Boolean));
+        }
+      }
+
+      if (params.classes) {
+        classesToCheck.push(...params.classes);
+      }
+
+      // Deduplicate
+      classesToCheck = [...new Set(classesToCheck)];
+
+      if (classesToCheck.length === 0) {
+        return {
+          content: [{ type: "text" as const, text: "No classes to check. Provide `classes` or `file`." }],
+          details: {},
+        };
+      }
+
+      // Parse tailwind config to get custom theme values
+      const configPath = join(info.root, "tailwind.config.ts");
+      let customColors: string[] = [];
+      let customScreens: string[] = [];
+      let plugins: string[] = [];
+
+      if (existsSync(configPath)) {
+        try {
+          const configContent = readFileSync(configPath, "utf-8");
+          // Extract theme colors
+          const themeMatch = configContent.match(/theme\s*:\s*\{[^}]*(?:{[^}]*}[^}]*)*\}/s);
+          if (themeMatch) {
+            const colorMatches = themeMatch[0].matchAll(/['"](\w+)['"]\s*:/g);
+            for (const m of colorMatches) {
+              if (!["extend", "colors", "screens", "fontFamily"].includes(m[1])) {
+                customColors.push(m[1]);
+              }
+            }
+          }
+          // Check for plugins
+          if (configContent.includes("@tailwindcss/typography")) plugins.push("typography");
+          if (configContent.includes("@tailwindcss/forms")) plugins.push("forms");
+          if (configContent.includes("daisyui")) plugins.push("daisyui");
+        } catch {
+          // ignore parse errors
+        }
+      }
+
+      // Known valid Tailwind prefixes for basic validation
+      const validPrefixes = [
+        // Layout
+        "container", "box", "block", "inline", "flex", "grid", "hidden",
+        "flow-root", "contents", "table", "list-item",
+        // Flexbox & Grid
+        "flex-row", "flex-col", "flex-wrap", "flex-nowrap", "flex-1", "flex-auto", "flex-initial", "flex-none",
+        "grow", "shrink", "basis",
+        "grid-cols", "grid-rows", "col-span", "row-span", "col-start", "col-end", "row-start", "row-end",
+        "gap", "gap-x", "gap-y",
+        "justify", "items", "self", "place", "content",
+        "order",
+        // Spacing
+        "p", "px", "py", "pt", "pr", "pb", "pl",
+        "m", "mx", "my", "mt", "mr", "mb", "ml",
+        "space-x", "space-y",
+        // Sizing
+        "w", "h", "min-w", "min-h", "max-w", "max-h", "size",
+        // Typography
+        "text", "font", "tracking", "leading", "list", "text-opacity",
+        "underline", "line-through", "no-underline", "uppercase", "lowercase", "capitalize", "normal-case",
+        "truncate", "text-ellipsis", "text-clip", "whitespace", "break",
+        "antialiased", "subpixel-antialiased",
+        // Background
+        "bg", "bg-opacity", "bg-gradient",
+        // Borders
+        "border", "border-x", "border-y", "border-t", "border-r", "border-b", "border-l",
+        "rounded", "rounded-t", "rounded-r", "rounded-b", "rounded-l",
+        "rounded-tl", "rounded-tr", "rounded-br", "rounded-bl",
+        "divide", "divide-x", "divide-y",
+        "ring", "ring-offset", "outline",
+        // Effects
+        "shadow", "opacity", "blur", "brightness", "contrast", "grayscale",
+        "hue-rotate", "invert", "saturate", "sepia", "drop-shadow",
+        // Transitions
+        "transition", "duration", "ease", "delay", "animate",
+        // Transforms
+        "scale", "rotate", "translate", "skew", "origin",
+        // Interactivity
+        "cursor", "select", "resize", "pointer-events",
+        "scroll", "snap",
+        // SVG
+        "fill", "stroke", "stroke-width",
+        // Accessibility
+        "sr-only",
+        // Layout position
+        "static", "fixed", "absolute", "relative", "sticky",
+        "inset", "inset-x", "inset-y", "top", "right", "bottom", "left",
+        "z", "visible", "invisible", "overflow",
+        // Dark mode & responsive - these are modifiers, not standalone classes
+        "dark:", "sm:", "md:", "lg:", "xl:", "2xl:", "hover:", "focus:", "active:",
+        "group-hover:", "focus-within:", "focus-visible:", "disabled:",
+        "first:", "last:", "odd:", "even:", "motion-safe:", "motion-reduce:",
+        "has-", "aria-", "data-",
+      ];
+
+      const problematic: Array<{ class: string; reason: string }> = [];
+      const unknown: string[] = [];
+
+      for (const cls of classesToCheck) {
+        // Skip empty, modifiers, and arbitrary values
+        if (!cls || cls === "class" || cls === "className") continue;
+        if (cls.startsWith("dark:") || cls.startsWith("sm:") || cls.startsWith("md:") ||
+            cls.startsWith("lg:") || cls.startsWith("xl:") || cls.startsWith("2xl:") ||
+            cls.startsWith("hover:") || cls.startsWith("focus:") || cls.startsWith("active:") ||
+            cls.startsWith("group-") || cls.startsWith("peer-") ||
+            cls.startsWith("has-[") || cls.startsWith("data-[")) continue;
+
+        // Arbitrary values are always valid
+        if (cls.includes("[") && cls.includes("]")) continue;
+
+        // Check for common mistakes
+        const lower = cls.toLowerCase();
+
+        // Check for typos in common classes
+        if (lower === "flex-box") problematic.push({ class: cls, reason: "Did you mean 'flex'?" });
+        else if (lower === "text-center") continue; // valid
+        else if (lower === "text-centre") problematic.push({ class: cls, reason: "Did you mean 'text-center'?" });
+        else if (lower === "bg-transaprent") problematic.push({ class: cls, reason: "Did you mean 'bg-transparent'?" });
+        else if (lower === "bg-card" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-card is a shadcn-svelte CSS variable. Ensure it's defined in your global CSS." });
+        else if (lower === "text-card-foreground" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "text-card-foreground is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-primary" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-primary is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-secondary" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-secondary is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-muted" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-muted is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-accent" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-accent is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-destructive" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-destructive is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-border" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-border is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-input" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-input is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-ring" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-ring is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-background" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-background is a shadcn-svelte CSS variable." });
+        else if (lower === "bg-foreground" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-foreground is a shadcn-svelte CSS variable." });
+      }
+
+      const resultParts: string[] = [];
+      resultParts.push(`Checked ${classesToCheck.length} unique Tailwind classes.`);
+
+      if (problematic.length > 0) {
+        resultParts.push(`\n### Potential issues (${problematic.length}):`);
+        for (const p of problematic) {
+          resultParts.push(`- \`${p.class}\`: ${p.reason}`);
+        }
+      }
+
+      if (unknown.length > 0) {
+        resultParts.push(`\n### Unknown classes (${unknown.length}):`);
+        resultParts.push(`- ${unknown.map((c) => `\`${c}\``).join(", ")}`);
+      }
+
+      if (problematic.length === 0 && unknown.length === 0) {
+        resultParts.push("\n✅ All classes appear valid.");
+      }
+
+      if (plugins.length > 0) {
+        resultParts.push(`\n\n**Detected plugins:** ${plugins.join(", ")}`);
+      }
+
+      return {
+        content: [{ type: "text" as const, text: resultParts.join("\n") }],
+        details: { totalChecked: classesToCheck.length, problematic, unknown },
+      };
+    },
+  };
+}
+
+// ── Tool: run_dev_server ───────────────────────────────────────────────────
+
+export function runDevServerTool() {
+  return {
+    name: "run_dev_server",
+    label: "Run Dev Server",
+    description:
+      "Start or check the status of the project's development server. Returns the URL where the app is running.",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("check"),
+        Type.Literal("start"),
+        Type.Literal("restart"),
+      ], {
+        description: "Check status, start the dev server, or restart it.",
+      }),
+    }),
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext) {
+      const info = getProjectInfo(ctx.cwd);
+      if (!info) {
+        return {
+          content: [{ type: "text" as const, text: "No project found." }],
+          details: {},
+        };
+      }
+
+      // Check if dev server is already running
+      const checkRunning = (): { running: boolean; url: string; port: number } => {
+        try {
+          // Try common ports
+          const ports = [5173, 5174, 5175, 3000, 3001, 4173];
+          for (const port of ports) {
+            try {
+              execSync(`lsof -ti:${port} 2>/dev/null || ss -tlnp 2>/dev/null | grep ":${port}"`, {
+                timeout: 2000,
+                encoding: "utf-8",
+              });
+              return { running: true, url: `http://localhost:${port}`, port };
+            } catch {
+              continue;
+            }
+          }
+        } catch {
+          // ignore
+        }
+        return { running: false, url: "", port: 0 };
+      };
+
+      const status = checkRunning();
+
+      if (params.action === "check") {
+        if (status.running) {
+          return {
+            content: [{ type: "text" as const, text: `Dev server is running at ${status.url}` }],
+            details: status,
+          };
+        }
+        return {
+          content: [{ type: "text" as const, text: "Dev server is not running." }],
+          details: status,
+        };
+      }
+
+      if (params.action === "start" && status.running) {
+        return {
+          content: [{ type: "text" as const, text: `Dev server is already running at ${status.url}` }],
+          details: status,
+        };
+      }
+
+      onUpdate?.({ content: [{ type: "text", text: `Starting dev server with: ${info.devCommand}` }] });
+
+      try {
+        // Start in background
+        const output = execSync(info.devCommand, {
+          cwd: info.root,
+          encoding: "utf-8",
+          timeout: 15000,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        return {
+          content: [{ type: "text" as const, text: `Dev server started.\n\nOutput:\n\`\`\`\n${output.slice(-2000)}\n\`\`\`` }],
+          details: {},
+        };
+      } catch (e: any) {
+        const stderr = e.stderr?.toString() ?? "";
+        const stdout = e.stdout?.toString() ?? "";
+        return {
+          content: [{ type: "text" as const, text: `Dev server output:\n\`\`\`\n${(stdout + stderr).slice(-3000)}\n\`\`\`` }],
+          details: { error: e.message },
+        };
+      }
+    },
+  };
+}
+
+// ── Tool: explain_type_errors ───────────────────────────────────────────────
+
+/**
+ * Map TypeScript error codes to human-readable explanations.
+ * Covers the most common errors encountered in SvelteKit projects.
+ */
+const TS_ERROR_EXPLANATIONS: Record<number, string> = {
+  // ── Type mismatches ────────────────────────────────────────────────
+  2322: "Type mismatch — you're assigning a value of one type to a variable/prop/parameter that expects a different type.",
+  2345: "Wrong argument type — the function expects a different type than what you're passing.",
+  2554: "Wrong number of arguments — the function expects more or fewer arguments than you're providing.",
+  2559: "No overload matches — none of the function's overloaded signatures accept your arguments.",
+
+  // ── Missing / unknown ──────────────────────────────────────────────
+  2339: "Property doesn't exist — you're accessing a property that isn't defined on this type.",
+  2551: "Property doesn't exist (did you mean X?) — similar name exists, possible typo.",
+  2304: "Name not found — the variable/function/type you're referencing doesn't exist in scope.",
+  2307: "Module not found — the import path doesn't resolve to an existing module.",
+
+  // ── Null / undefined ───────────────────────────────────────────────
+  18046: "Possibly undefined — you're using a value that might be undefined. Add a guard (`if`) or use `!` (non-null assertion) if you're sure.",
+  18047: "Possibly null — the value could be null. Add a null check.",
+  18048: "Possibly undefined — variable may not have been assigned before use.",
+  2532: "Possibly undefined — you're indexing/dereferencing something that might be undefined.",
+
+  // ── Structural mismatches ──────────────────────────────────────────
+  2740: "Missing properties — the object is missing required fields that the target type expects.",
+  2741: "Missing properties — the returned/assigned object is incomplete. Add the missing fields or make them optional.",
+  2739: "Missing properties — the object literal is missing fields from the expected type.",
+  2326: "Excess properties — the object has extra fields not in the target type. Remove them or use a type assertion.",
+  2353: "Excess properties — object literal has properties that don't exist on the target type.",
+
+  // ── Readonly / const ───────────────────────────────────────────────
+  2540: "Read-only violation — you're trying to modify a property that is marked `readonly`.",
+  2324: "Incompatible with readonly — a mutable array/object can't go where a readonly one is expected.",
+
+  // ── Function return / assignment ───────────────────────────────────
+  2355: "Function declared to return a type but returns nothing — add a `return` statement or change the return type to `void`.",
+  2329: "Recursive type reference — the type refers to itself in a way TS can't resolve. Break the cycle with an interface.",
+
+  // ── Generics / inference ───────────────────────────────────────────
+  2312: "Interface/type can't be both — two declarations conflict. Check for duplicate definitions.",
+  2300: "Duplicate identifier — the same name is declared twice in the same scope.",
+  2323: "Circular constraint — a generic parameter references itself. Restructure the types.",
+
+  // ── Modules / imports ──────────────────────────────────────────────
+  2305: "Module has no default export — use a named import instead: `import { X } from '...'`.",
+  2306: "File is not a module — add `export {}` or an export statement to make TS treat it as a module.",
+  2334: "Namespace import can't be called — `import * as X` creates a namespace, not a function.",
+  2497: "Cannot import type as value — you're using a type-only import at runtime. Use `import type` for type-only imports.",
+
+  // ── Reactivity / Svelte-specific ───────────────────────────────────
+  6133: "Unused variable — a variable/import is declared but never used. Remove it or use it.",
+  6196: "Unused import — remove it or prefix with `_` to suppress.",
+  6192: "Unused import — this import is never used as a value. Use `import type` instead.",
+  6198: "Destructured property is not used — remove it from the destructure.",
+
+  // ── Config / strict ────────────────────────────────────────────────
+  7006: "Implicit `any` — a parameter's type couldn't be inferred. Add an explicit type annotation.",
+  7010: "Implicit `any` return type — add a return type annotation to the function.",
+  7019: "Rest parameter has implicit `any` — add a type to the rest parameter.",
+  7030: "Not all code paths return a value — the function might exit without returning. Add a `return` to every branch.",
+  7034: "Variable implicitly has 'any' type — add an explicit type annotation.",
+
+  // ── Generics / constraints ─────────────────────────────────────────
+  2344: "Type doesn't satisfy constraint — the generic type argument doesn't meet the `extends` constraint.",
+
+  // ── Promise / async ────────────────────────────────────────────────
+  1062: "Promise-returning function is not awaited — add `await` or handle the promise.",
+  1308: "Await can only be used in async functions — make the containing function `async`.",
+
+  // ── Deprecation ────────────────────────────────────────────────────
+  6385: "Deprecated API — you're using an API marked as `@deprecated`. Follow the suggested replacement.",
+  6387: "Deprecated signature — the function overload you're using is deprecated. Use another overload.",
+};
+
+/** Fallback explanation when an error code isn't in our map. */
+function genericExplanation(code: number, message: string): string {
+  // Try to extract the key phrase from the TS error message
+  if (message.includes("is not assignable to")) {
+    return "Type mismatch — check that the types on both sides of the assignment/argument match.";
+  }
+  if (message.includes("does not exist on type")) {
+    return "Property or method doesn't exist — you may have a typo, or the type is missing that member.";
+  }
+  if (message.includes("Cannot find")) {
+    return "Name or module not found — check spelling, verify the import path, or install the missing dependency.";
+  }
+  if (message.includes("possibly")) {
+    return "Null/undefined safety — TypeScript detected a value could be null or undefined. Add a guard or assertion.";
+  }
+  return `TypeScript error TS${code}: see https://typescript.tv/errors/#TS${code} for details.`;
+}
+
+export function explainTypeErrorsTool() {
+  return {
+    name: "explain_type_errors",
+    label: "Explain Type Errors",
+    description:
+      "Parse TypeScript compiler errors and explain them in plain, actionable language. " +
+      "Pass the raw output from `tsc --noEmit` or `svelte-check` to get human-readable explanations for each error.",
+    parameters: Type.Object({
+      errors: Type.String({
+        description: "Raw TypeScript error output (from tsc, svelte-check, or run_quality_pipeline)",
+      }),
+      file: Type.Optional(
+        Type.String({
+          description: "Optional: filter explanations to errors in a specific file",
+        })
+      ),
+    }),
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, _ctx: ExtensionContext) {
+      const errors = params.errors;
+      const fileFilter = params.file;
+
+      if (!errors || typeof errors !== "string") {
+        return {
+          content: [{ type: "text" as const, text: "No error output provided." }],
+          details: {},
+        };
+      }
+
+      // Parse TS error lines: "file.ts(line,col): error TS1234: message"
+      const pattern = /^(.+?)\((\d+),(\d+)\):\s+error\s+TS(\d+):\s+(.+)$/gm;
+      const explanations: Array<{
+        file: string;
+        line: number;
+        col: number;
+        code: number;
+        message: string;
+        explanation: string;
+      }> = [];
+
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(errors)) !== null) {
+        const [, file, lineStr, colStr, codeStr, message] = match;
+        const code = parseInt(codeStr, 10);
+        const line = parseInt(lineStr, 10);
+        const col = parseInt(colStr, 10);
+
+        if (fileFilter && !file.includes(fileFilter)) continue;
+
+        const explanation =
+          TS_ERROR_EXPLANATIONS[code] ?? genericExplanation(code, message);
+
+        explanations.push({ file, line, col, code, message, explanation });
+      }
+
+      if (explanations.length === 0) {
+        // No parseable TS errors found — might be other output
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "No parseable TypeScript errors found in the output. " +
+                "Make sure you're passing raw `tsc --noEmit` or `svelte-check` error output.",
+            },
+          ],
+          details: {},
+        };
+      }
+
+      // Build output grouped by file
+      const byFile = new Map<string, typeof explanations>();
+      for (const e of explanations) {
+        const existing = byFile.get(e.file) ?? [];
+        existing.push(e);
+        byFile.set(e.file, existing);
+      }
+
+      const sections: string[] = [];
+      sections.push(`Found ${explanations.length} TypeScript error(s) in ${byFile.size} file(s):\n`);
+
+      for (const [file, errors] of byFile) {
+        sections.push(`### ${file} (${errors.length} error${errors.length > 1 ? "s" : ""})\n`);
+        for (const e of errors) {
+          sections.push(
+            `- **Line ${e.line}** — TS${e.code}: ${e.message}\n` +
+              `  ${e.explanation}\n`
+          );
+        }
+      }
+
+      return {
+        content: [{ type: "text" as const, text: sections.join("\n") }],
+        details: { count: explanations.length, files: byFile.size, explanations },
+      };
+    },
+  };
+}
+
+// ── Tool: organize_imports ──────────────────────────────────────────────────
+
+export function organizeImportsTool() {
+  return {
+    name: "organize_imports",
+    label: "Organize Imports",
+    description:
+      "Scan TypeScript/Svelte files for import issues: unused imports, missing imports, duplicate imports, and import ordering. " +
+      "Can optionally fix unused imports automatically.",
+    parameters: Type.Object({
+      files: Type.Optional(
+        Type.Array(Type.String(), {
+          description:
+            "Specific files to check. If omitted, scans all recently changed .ts/.svelte files in the project.",
+        })
+      ),
+      fix: Type.Optional(
+        Type.Boolean({
+          description:
+            "If true, automatically remove unused imports. Default: false (report only).",
+        })
+      ),
+    }),
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext) {
+      const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+      const { join, dirname } = await import("node:path");
+      const { execSync } = await import("node:child_process");
+      const { getProjectInfo } = await import("./project");
+
+      const info = getProjectInfo(ctx.cwd);
+      const root = info?.root ?? ctx.cwd;
+
+      // Determine which files to check
+      let files: string[] = [];
+      if (params.files?.length) {
+        files = params.files.map((f: string) => join(root, f));
+      } else {
+        // Find recently changed .ts/.svelte files via git
+        try {
+          const changed = execSync(
+            "git diff --name-only HEAD -- '*.ts' '*.svelte' '*.js'",
+            { cwd: root, encoding: "utf-8", timeout: 5000 }
+          ).trim();
+          if (changed) {
+            files = changed.split("\n").map((f) => join(root, f));
+          }
+        } catch {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: "No files specified and could not detect git changes. Provide `files` parameter.",
+              },
+            ],
+            details: {},
+          };
+        }
+      }
+
+      // Filter to existing files
+      files = files.filter((f) => {
+        const ext = f.endsWith(".ts") || f.endsWith(".svelte") || f.endsWith(".js");
+        return ext && existsSync(f);
+      });
+
+      if (files.length === 0) {
+        return {
+          content: [
+            { type: "text" as const, text: "No relevant files found to check." },
+          ],
+          details: {},
+        };
+      }
+
+      onUpdate?.({
+        content: [
+          { type: "text", text: `Scanning ${files.length} file(s) for import issues...` },
+        ],
+      });
+
+      const issues: Array<{
+        file: string;
+        type: "unused" | "duplicate" | "import-type" | "missing-module";
+        line: number;
+        importName: string;
+        suggestion: string;
+      }> = [];
+
+      const fixed: string[] = [];
+
+      for (const file of files) {
+        if (!existsSync(file)) continue;
+        const content = readFileSync(file, "utf-8");
+        const lines = content.split("\n");
+
+        // Extract all import statements
+        const imports: Array<{
+          line: number;
+          text: string;
+          names: string[];
+          source: string;
+          isType: boolean;
+        }> = [];
+
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i].trim();
+
+          // import { X, Y } from 'module'
+          let m = line.match(
+            /^import\s+(type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/
+          );
+          if (m) {
+            const names = m[2]
+              .split(",")
+              .map((n) => n.trim())
+              .filter((n) => n && !n.startsWith("//"));
+            imports.push({
+              line: i + 1,
+              text: line,
+              names,
+              source: m[3],
+              isType: !!m[1],
+            });
+            continue;
+          }
+
+          // import Name from 'module'
+          m = line.match(/^import\s+(\w+)\s+from\s+['"]([^'"]+)['"]/);
+          if (m) {
+            imports.push({
+              line: i + 1,
+              text: line,
+              names: [m[1]],
+              source: m[2],
+              isType: false,
+            });
+            continue;
+          }
+
+          // import * as Name from 'module'
+          m = line.match(/^import\s+\*\s+as\s+(\w+)\s+from\s+['"]([^'"]+)['"]/);
+          if (m) {
+            imports.push({
+              line: i + 1,
+              text: line,
+              names: [m[1]],
+              source: m[2],
+              isType: false,
+            });
+          }
+        }
+
+        // Build set of all identifiers used in the file (excluding import lines)
+        const bodyContent = lines.join("\n");
+
+        for (const imp of imports) {
+          for (const name of imp.names) {
+            // Clean the name (remove `as Alias`)
+            const cleanName = name.split(/\s+as\s+/)[0].trim();
+            if (!cleanName) continue;
+
+            // Count occurrences outside import statements
+            const importLinesText = imports.map((i) => i.text).join("\n");
+            const nonImportContent = bodyContent
+              .split("\n")
+              .filter((l) => !importLinesText.includes(l.trim()))
+              .join("\n");
+
+            const regex = new RegExp(`\\b${escapeRegex(cleanName)}\\b`, "g");
+            const usageMatches = nonImportContent.match(regex);
+            const usageCount = usageMatches ? usageMatches.length : 0;
+
+            if (usageCount === 0) {
+              // Check if it's used in type position (Svelte `$props()` destructure, etc.)
+              const typePatterns = [
+                new RegExp(`:\\s*${escapeRegex(cleanName)}\\b`),
+                new RegExp(`<${escapeRegex(cleanName)}\\b`),
+                new RegExp(`as\\s+${escapeRegex(cleanName)}\\b`),
+                new RegExp(`\\$${escapeRegex(cleanName)}`),
+              ];
+              const usedAsType = typePatterns.some((p) =>
+                p.test(nonImportContent)
+              );
+
+              if (!usedAsType) {
+                issues.push({
+                  file,
+                  type: "unused",
+                  line: imp.line,
+                  importName: cleanName,
+                  suggestion: `Remove unused import: \`${cleanName}\``,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // Build result
+      const resultParts: string[] = [];
+      resultParts.push(`Scanned ${files.length} file(s). Found ${issues.length} issue(s).\n`);
+
+      if (issues.length === 0) {
+        resultParts.push("No import issues found.");
+      } else {
+        const byFile = new Map<string, typeof issues>();
+        for (const issue of issues) {
+          const existing = byFile.get(issue.file) ?? [];
+          existing.push(issue);
+          byFile.set(issue.file, existing);
+        }
+
+        for (const [file, fileIssues] of byFile) {
+          const rel = file.replace(root, "").replace(/^\//, "");
+          resultParts.push(`### ${rel} (${fileIssues.length})\n`);
+          for (const issue of fileIssues) {
+            resultParts.push(`- Line ${issue.line}: ${issue.suggestion}`);
+          }
+          resultParts.push("");
+        }
+
+        if (params.fix && issues.every((i) => i.type === "unused")) {
+          // Auto-fix: remove unused import lines
+          // Group issues by file
+          const fileIssueMap = new Map<string, Set<number>>();
+          for (const issue of issues) {
+            const lines = fileIssueMap.get(issue.file) ?? new Set();
+            lines.add(issue.line);
+            fileIssueMap.set(issue.file, lines);
+          }
+
+          for (const [file, linesToRemove] of fileIssueMap) {
+            const content = readFileSync(file, "utf-8");
+            const contentLines = content.split("\n");
+            const filtered = contentLines.filter(
+              (_, i) => !linesToRemove.has(i + 1)
+            );
+            writeFileSync(file, filtered.join("\n"), "utf-8");
+            fixed.push(file.replace(root, "").replace(/^\//, ""));
+          }
+
+          if (fixed.length > 0) {
+            resultParts.push(
+              `\nFixed ${fixed.length} file(s): ${fixed.join(", ")}`
+            );
+          }
+        } else if (issues.length > 0) {
+          resultParts.push(
+            "\nRun with `fix: true` to automatically remove unused imports."
+          );
+        }
+      }
+
+      return {
+        content: [{ type: "text" as const, text: resultParts.join("\n") }],
+        details: { fileCount: files.length, issueCount: issues.length, fixed },
+      };
+    },
+  };
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export function registerAllTools(pi: ExtensionAPI) {
+  pi.registerTool(getProjectContextTool());
+  pi.registerTool(runQualityPipelineTool());
+  pi.registerTool(scaffoldSvelteComponentTool());
+  pi.registerTool(checkTailwindClassesTool());
+  pi.registerTool(runDevServerTool());
+  pi.registerTool(explainTypeErrorsTool());
+  pi.registerTool(organizeImportsTool());
+}
