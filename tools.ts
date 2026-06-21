@@ -115,6 +115,89 @@ async function findRunningPort(
   return { running: false, url: "", port: 0 };
 }
 
+// ── Tailwind config resolution (v3 JS config + v4 CSS @theme) ──────────────
+
+// shadcn-svelte ships these as CSS-variable color tokens (bg-card, text-primary…).
+const SHADCN_TOKENS = [
+  "background", "foreground", "card", "card-foreground",
+  "popover", "popover-foreground", "primary", "primary-foreground",
+  "secondary", "secondary-foreground", "muted", "muted-foreground",
+  "accent", "accent-foreground", "destructive", "destructive-foreground",
+  "border", "input", "ring",
+];
+
+interface TailwindConfig {
+  version: 3 | 4 | null;
+  source: string; // file the config came from, "" if none
+  themeColors: Set<string>; // color token names known to be valid
+  plugins: string[];
+}
+
+/**
+ * Resolve Tailwind config from either a v3 JS/TS config file or a v4 CSS file
+ * (`@import "tailwindcss"` + `@theme { --color-* }` + `@plugin`). Tailwind v4
+ * has no config.ts, so the old config.ts-only path missed it entirely.
+ */
+function readTailwindConfig(root: string, hasShadcn: boolean): TailwindConfig {
+  const themeColors = new Set<string>();
+  const plugins: string[] = [];
+
+  if (hasShadcn) {
+    plugins.push("shadcn");
+    for (const t of SHADCN_TOKENS) themeColors.add(t);
+  }
+
+  // v3: JS/TS config file.
+  const v3Names = [
+    "tailwind.config.ts", "tailwind.config.js",
+    "tailwind.config.mjs", "tailwind.config.cjs",
+  ];
+  for (const name of v3Names) {
+    const p = join(root, name);
+    if (!existsSync(p)) continue;
+    try {
+      const c = readFileSync(p, "utf-8");
+      const themeMatch = c.match(/theme\s*:\s*\{[^}]*(?:{[^}]*}[^}]*)*\}/s);
+      if (themeMatch) {
+        for (const m of themeMatch[0].matchAll(/['"]([\w-]+)['"]\s*:/g)) {
+          if (!["extend", "colors", "screens", "fontFamily"].includes(m[1])) {
+            themeColors.add(m[1]);
+          }
+        }
+      }
+      if (c.includes("@tailwindcss/typography")) plugins.push("typography");
+      if (c.includes("@tailwindcss/forms")) plugins.push("forms");
+      if (c.includes("daisyui")) plugins.push("daisyui");
+    } catch {
+      /* ignore parse errors */
+    }
+    return { version: 3, source: name, themeColors, plugins };
+  }
+
+  // v4: CSS-first config. Find a CSS entry that pulls in Tailwind or has @theme.
+  const cssCandidates = [
+    "src/app.css", "src/app.pcss", "src/app.postcss",
+    "src/styles/app.css", "src/lib/styles/app.css",
+    "app.css", "src/index.css", "src/main.css",
+  ];
+  for (const rel of cssCandidates) {
+    const p = join(root, rel);
+    if (!existsSync(p)) continue;
+    let c: string;
+    try { c = readFileSync(p, "utf-8"); } catch { continue; }
+    if (!/@import\s+["']tailwindcss["']|@theme\b/.test(c)) continue;
+    // @theme { --color-<name>: ... }
+    for (const m of c.matchAll(/--color-([\w-]+)\s*:/g)) themeColors.add(m[1]);
+    // @plugin "name"
+    for (const m of c.matchAll(/@plugin\s+["']([^"']+)["']/g)) {
+      plugins.push(m[1].replace(/^@tailwindcss\//, "").replace(/^tailwindcss-/, ""));
+    }
+    return { version: 4, source: rel, themeColors, plugins };
+  }
+
+  return { version: hasShadcn ? 4 : null, source: "", themeColors, plugins };
+}
+
 // ── Tool: get_project_context ──────────────────────────────────────────────
 
 export function getProjectContextTool() {
@@ -422,96 +505,11 @@ export function checkTailwindClassesTool() {
         };
       }
 
-      // Parse tailwind config to get custom theme values
-      const configPath = join(info.root, "tailwind.config.ts");
-      let customColors: string[] = [];
-      let customScreens: string[] = [];
-      let plugins: string[] = [];
-
-      // shadcn-svelte defines bg-card/bg-primary/etc. as CSS variables.
-      // Mark it present so those classes aren't flagged as errors.
-      if (info.stack.hasShadcn) plugins.push("shadcn");
-
-      if (existsSync(configPath)) {
-        try {
-          const configContent = readFileSync(configPath, "utf-8");
-          // Extract theme colors
-          const themeMatch = configContent.match(/theme\s*:\s*\{[^}]*(?:{[^}]*}[^}]*)*\}/s);
-          if (themeMatch) {
-            const colorMatches = themeMatch[0].matchAll(/['"](\w+)['"]\s*:/g);
-            for (const m of colorMatches) {
-              if (!["extend", "colors", "screens", "fontFamily"].includes(m[1])) {
-                customColors.push(m[1]);
-              }
-            }
-          }
-          // Check for plugins
-          if (configContent.includes("@tailwindcss/typography")) plugins.push("typography");
-          if (configContent.includes("@tailwindcss/forms")) plugins.push("forms");
-          if (configContent.includes("daisyui")) plugins.push("daisyui");
-        } catch {
-          // ignore parse errors
-        }
-      }
-
-      // Known valid Tailwind prefixes for basic validation
-      const validPrefixes = [
-        // Layout
-        "container", "box", "block", "inline", "flex", "grid", "hidden",
-        "flow-root", "contents", "table", "list-item",
-        // Flexbox & Grid
-        "flex-row", "flex-col", "flex-wrap", "flex-nowrap", "flex-1", "flex-auto", "flex-initial", "flex-none",
-        "grow", "shrink", "basis",
-        "grid-cols", "grid-rows", "col-span", "row-span", "col-start", "col-end", "row-start", "row-end",
-        "gap", "gap-x", "gap-y",
-        "justify", "items", "self", "place", "content",
-        "order",
-        // Spacing
-        "p", "px", "py", "pt", "pr", "pb", "pl",
-        "m", "mx", "my", "mt", "mr", "mb", "ml",
-        "space-x", "space-y",
-        // Sizing
-        "w", "h", "min-w", "min-h", "max-w", "max-h", "size",
-        // Typography
-        "text", "font", "tracking", "leading", "list", "text-opacity",
-        "underline", "line-through", "no-underline", "uppercase", "lowercase", "capitalize", "normal-case",
-        "truncate", "text-ellipsis", "text-clip", "whitespace", "break",
-        "antialiased", "subpixel-antialiased",
-        // Background
-        "bg", "bg-opacity", "bg-gradient",
-        // Borders
-        "border", "border-x", "border-y", "border-t", "border-r", "border-b", "border-l",
-        "rounded", "rounded-t", "rounded-r", "rounded-b", "rounded-l",
-        "rounded-tl", "rounded-tr", "rounded-br", "rounded-bl",
-        "divide", "divide-x", "divide-y",
-        "ring", "ring-offset", "outline",
-        // Effects
-        "shadow", "opacity", "blur", "brightness", "contrast", "grayscale",
-        "hue-rotate", "invert", "saturate", "sepia", "drop-shadow",
-        // Transitions
-        "transition", "duration", "ease", "delay", "animate",
-        // Transforms
-        "scale", "rotate", "translate", "skew", "origin",
-        // Interactivity
-        "cursor", "select", "resize", "pointer-events",
-        "scroll", "snap",
-        // SVG
-        "fill", "stroke", "stroke-width",
-        // Accessibility
-        "sr-only",
-        // Layout position
-        "static", "fixed", "absolute", "relative", "sticky",
-        "inset", "inset-x", "inset-y", "top", "right", "bottom", "left",
-        "z", "visible", "invisible", "overflow",
-        // Dark mode & responsive - these are modifiers, not standalone classes
-        "dark:", "sm:", "md:", "lg:", "xl:", "2xl:", "hover:", "focus:", "active:",
-        "group-hover:", "focus-within:", "focus-visible:", "disabled:",
-        "first:", "last:", "odd:", "even:", "motion-safe:", "motion-reduce:",
-        "has-", "aria-", "data-",
-      ];
+      // Resolve theme tokens + plugins from v3 config OR v4 CSS @theme.
+      const tw = readTailwindConfig(info.root, info.stack.hasShadcn);
+      const plugins = tw.plugins;
 
       const problematic: Array<{ class: string; reason: string }> = [];
-      const unknown: string[] = [];
 
       for (const cls of classesToCheck) {
         // Skip empty, modifiers, and arbitrary values
@@ -528,51 +526,59 @@ export function checkTailwindClassesTool() {
         // Check for common mistakes
         const lower = cls.toLowerCase();
 
-        // Check for typos in common classes
-        if (lower === "flex-box") problematic.push({ class: cls, reason: "Did you mean 'flex'?" });
-        else if (lower === "text-center") continue; // valid
-        else if (lower === "text-centre") problematic.push({ class: cls, reason: "Did you mean 'text-center'?" });
-        else if (lower === "bg-transaprent") problematic.push({ class: cls, reason: "Did you mean 'bg-transparent'?" });
-        else if (lower === "bg-card" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-card is a shadcn-svelte CSS variable. Ensure it's defined in your global CSS." });
-        else if (lower === "text-card-foreground" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "text-card-foreground is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-primary" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-primary is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-secondary" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-secondary is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-muted" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-muted is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-accent" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-accent is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-destructive" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-destructive is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-border" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-border is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-input" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-input is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-ring" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-ring is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-background" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-background is a shadcn-svelte CSS variable." });
-        else if (lower === "bg-foreground" && !plugins.includes("shadcn")) problematic.push({ class: cls, reason: "bg-foreground is a shadcn-svelte CSS variable." });
+        // Typo checks.
+        if (lower === "flex-box") { problematic.push({ class: cls, reason: "Did you mean 'flex'?" }); continue; }
+        if (lower === "text-centre") { problematic.push({ class: cls, reason: "Did you mean 'text-center'?" }); continue; }
+        if (lower === "bg-transaprent") { problematic.push({ class: cls, reason: "Did you mean 'bg-transparent'?" }); continue; }
+
+        // Design-token color utilities (bg-/text-/border-/ring-… <token>).
+        // A token that looks like a shadcn/design-system variable but isn't
+        // defined in the config or @theme resolves to no CSS — flag only those.
+        const m = lower.match(
+          /^(?:bg|text|border|ring|fill|stroke|from|to|via|outline|divide|placeholder|caret|accent|decoration|shadow)-([\w-]+?)(?:\/\d+)?$/,
+        );
+        if (m) {
+          const token = m[1];
+          if (SHADCN_TOKENS.includes(token) && !tw.themeColors.has(token)) {
+            problematic.push({
+              class: cls,
+              reason: `'${token}' looks like a design-system color token but isn't defined in ${tw.source || "your Tailwind config or @theme"}. Ensure the CSS variable exists.`,
+            });
+          }
+        }
       }
 
       const resultParts: string[] = [];
-      resultParts.push(`Checked ${classesToCheck.length} unique Tailwind classes.`);
+      const versionLabel = tw.version ? `Tailwind v${tw.version}` : "Tailwind";
+      const srcLabel = tw.source ? ` (config: ${tw.source})` : "";
+      resultParts.push(`Checked ${classesToCheck.length} unique classes against ${versionLabel}${srcLabel}.`);
 
       if (problematic.length > 0) {
         resultParts.push(`\n### Potential issues (${problematic.length}):`);
         for (const p of problematic) {
           resultParts.push(`- \`${p.class}\`: ${p.reason}`);
         }
+      } else {
+        resultParts.push("\n✅ No problems detected.");
       }
 
-      if (unknown.length > 0) {
-        resultParts.push(`\n### Unknown classes (${unknown.length}):`);
-        resultParts.push(`- ${unknown.map((c) => `\`${c}\``).join(", ")}`);
+      if (tw.themeColors.size > 0) {
+        resultParts.push(`\n**Known theme color tokens:** ${[...tw.themeColors].sort().join(", ")}`);
       }
-
-      if (problematic.length === 0 && unknown.length === 0) {
-        resultParts.push("\n✅ All classes appear valid.");
-      }
-
       if (plugins.length > 0) {
-        resultParts.push(`\n\n**Detected plugins:** ${plugins.join(", ")}`);
+        resultParts.push(`**Detected plugins:** ${plugins.join(", ")}`);
       }
 
       return {
         content: [{ type: "text" as const, text: resultParts.join("\n") }],
-        details: { totalChecked: classesToCheck.length, problematic, unknown },
+        details: {
+          totalChecked: classesToCheck.length,
+          problematic,
+          tailwindVersion: tw.version,
+          configSource: tw.source,
+          themeColors: [...tw.themeColors],
+          plugins,
+        },
       };
     },
   };
