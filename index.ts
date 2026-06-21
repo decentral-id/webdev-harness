@@ -269,7 +269,7 @@ export default function (pi: ExtensionAPI) {
   // ═══════════════════════════════════════════════════════════════════════
 
   pi.on("session_start", async (_event, ctx) => {
-    state.projectInfo = getProjectInfo(ctx.cwd);
+    state.projectInfo = getProjectInfo(ctx.cwd, { force: true });
 
     // Restore quality gate preference from session
     for (const entry of ctx.sessionManager.getEntries()) {
@@ -330,7 +330,7 @@ export default function (pi: ExtensionAPI) {
       // React to git branch changes
       const unsub = footerData.onBranchChange(() => {
         if (state.projectInfo) {
-          state.projectInfo = getProjectInfo(state.projectInfo.root);
+          state.projectInfo = getProjectInfo(state.projectInfo.root, { force: true });
         }
         tui.requestRender();
       });
@@ -921,7 +921,7 @@ export default function (pi: ExtensionAPI) {
         });
         if (commit.code === 0) {
           ctx.ui.notify(`${ICONS.checkPass} Committed!\n${(commit.stdout || "").trim()}`, "info");
-          state.projectInfo = getProjectInfo(info.root);
+          state.projectInfo = getProjectInfo(info.root, { force: true });
           refreshFooter();
         } else {
           ctx.ui.notify(`Commit failed: ${(commit.stderr || commit.stdout || "").trim()}`, "error");

@@ -77,8 +77,42 @@ function readJson(path: string): Record<string, any> | null {
   }
 }
 
-export function getProjectInfo(cwd: string): ProjectInfo | null {
+// ── Cache ────────────────────────────────────────────────────────────────
+// getProjectInfo is called on every turn, every tool call, and every command.
+// Each rebuild does fs scans, reads context files, and spawns git twice
+// (blocking execSync). Memoize by root with a short TTL so repeated calls
+// within a turn collapse to one. Events that change state (commit, branch
+// switch, session start) pass { force: true } to bypass the cache.
+
+interface CacheEntry { info: ProjectInfo; ts: number; }
+let infoCache: CacheEntry | null = null;
+const INFO_TTL_MS = 3000;
+
+export function clearProjectInfoCache(): void {
+  infoCache = null;
+}
+
+export function getProjectInfo(
+  cwd: string,
+  opts?: { force?: boolean },
+): ProjectInfo | null {
   const root = findProjectRoot(cwd);
+  const now = Date.now();
+  if (
+    !opts?.force &&
+    infoCache &&
+    infoCache.info.root === root &&
+    now - infoCache.ts < INFO_TTL_MS
+  ) {
+    return infoCache.info;
+  }
+  const info = buildProjectInfo(root);
+  if (info) infoCache = { info, ts: now };
+  else infoCache = null;
+  return info;
+}
+
+function buildProjectInfo(root: string): ProjectInfo | null {
   let pkg = readJson(join(root, "package.json"));
 
   // Monorepo fallback: no root package.json, scan subdirectories
