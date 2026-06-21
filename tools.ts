@@ -3,9 +3,10 @@
  */
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { execSync, exec as _exec } from "node:child_process";
+import { exec as _exec, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, closeSync } from "node:fs";
+import { connect } from "node:net";
 import { join, dirname } from "node:path";
 import { getProjectInfo, formatStackSummary, type ProjectInfo } from "./project";
 
@@ -76,6 +77,42 @@ export async function runChecks(
     }
   }
   return results;
+}
+
+// ── Dev-server helpers ─────────────────────────────────────────────────────
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** TCP-probe a localhost port. Non-blocking; works where lsof/ss are absent (WSL). */
+function probePort(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = connect({ host: "127.0.0.1", port });
+    let settled = false;
+    const done = (v: boolean) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(v);
+    };
+    sock.setTimeout(400);
+    sock.once("connect", () => done(true));
+    sock.once("timeout", () => done(false));
+    sock.once("error", () => done(false));
+  });
+}
+
+/** Return the first common dev-server port that accepts a connection. */
+async function findRunningPort(
+  ports: number[],
+): Promise<{ running: boolean; url: string; port: number }> {
+  for (const port of ports) {
+    if (await probePort(port)) {
+      return { running: true, url: `http://localhost:${port}`, port };
+    }
+  }
+  return { running: false, url: "", port: 0 };
 }
 
 // ── Tool: get_project_context ──────────────────────────────────────────────
@@ -567,41 +604,16 @@ export function runDevServerTool() {
         };
       }
 
-      // Check if dev server is already running
-      const checkRunning = (): { running: boolean; url: string; port: number } => {
-        try {
-          // Try common ports
-          const ports = [5173, 5174, 5175, 3000, 3001, 4173];
-          for (const port of ports) {
-            try {
-              execSync(`lsof -ti:${port} 2>/dev/null || ss -tlnp 2>/dev/null | grep ":${port}"`, {
-                timeout: 2000,
-                encoding: "utf-8",
-              });
-              return { running: true, url: `http://localhost:${port}`, port };
-            } catch {
-              continue;
-            }
-          }
-        } catch {
-          // ignore
-        }
-        return { running: false, url: "", port: 0 };
-      };
+      const ports = [5173, 5174, 5175, 3000, 3001, 4173];
+      const pidFile = join(info.root, ".pi", "webdev-harness", "dev-server.pid");
+      const logFile = join(info.root, ".pi", "webdev-harness", "dev-server.log");
 
-      const status = checkRunning();
+      const status = await findRunningPort(ports);
 
       if (params.action === "check") {
-        if (status.running) {
-          return {
-            content: [{ type: "text" as const, text: `Dev server is running at ${status.url}` }],
-            details: status,
-          };
-        }
-        return {
-          content: [{ type: "text" as const, text: "Dev server is not running." }],
-          details: status,
-        };
+        return status.running
+          ? { content: [{ type: "text" as const, text: `Dev server is running at ${status.url}` }], details: status }
+          : { content: [{ type: "text" as const, text: "Dev server is not running." }], details: status };
       }
 
       if (params.action === "start" && status.running) {
@@ -611,28 +623,66 @@ export function runDevServerTool() {
         };
       }
 
-      onUpdate?.({ content: [{ type: "text", text: `Starting dev server with: ${info.devCommand}` }] });
+      // restart: terminate the previously-spawned server (whole process group).
+      if (params.action === "restart") {
+        try {
+          const pid = parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
+          if (pid) process.kill(-pid, "SIGTERM");
+          await delay(500);
+        } catch {
+          /* no prior pid, or already dead */
+        }
+      }
 
+      onUpdate?.({ content: [{ type: "text", text: `Starting dev server: ${info.devCommand}` }] });
+
+      // Background the server: detached + unref so it outlives this tool call.
+      // stdout/stderr go to a log file we can tail; the port poll confirms it came up.
+      const [cmd, ...cmdArgs] = info.devCommand.split(/\s+/);
+      mkdirSync(dirname(logFile), { recursive: true });
+      const out = openSync(logFile, "a");
+      let child;
       try {
-        // Start in background
-        const output = execSync(info.devCommand, {
+        child = spawn(cmd, cmdArgs, {
           cwd: info.root,
-          encoding: "utf-8",
-          timeout: 15000,
-          stdio: ["pipe", "pipe", "pipe"],
+          detached: true,
+          stdio: ["ignore", out, out],
         });
-        return {
-          content: [{ type: "text" as const, text: `Dev server started.\n\nOutput:\n\`\`\`\n${output.slice(-2000)}\n\`\`\`` }],
-          details: {},
-        };
       } catch (e: any) {
-        const stderr = e.stderr?.toString() ?? "";
-        const stdout = e.stdout?.toString() ?? "";
+        closeSync(out);
         return {
-          content: [{ type: "text" as const, text: `Dev server output:\n\`\`\`\n${(stdout + stderr).slice(-3000)}\n\`\`\`` }],
-          details: { error: e.message },
+          content: [{ type: "text" as const, text: `Failed to start dev server (\`${cmd}\`): ${e?.message ?? e}` }],
+          details: { error: String(e) },
         };
       }
+      child.unref();
+      closeSync(out); // child holds its own dup of the fd
+      if (child.pid) {
+        try { writeFileSync(pidFile, String(child.pid), "utf-8"); } catch {}
+      }
+
+      // Poll for the server to accept connections (up to ~12s).
+      let up = { running: false, url: "", port: 0 };
+      for (let i = 0; i < 24; i++) {
+        await delay(500);
+        up = await findRunningPort(ports);
+        if (up.running) break;
+      }
+
+      if (up.running) {
+        return {
+          content: [{ type: "text" as const, text: `Dev server started at ${up.url} (pid ${child.pid}, logs: .pi/webdev-harness/dev-server.log)` }],
+          details: { ...up, pid: child.pid, logFile },
+        };
+      }
+
+      // No port yet — surface the log tail to help diagnose a crash/slow boot.
+      let logTail = "";
+      try { logTail = readFileSync(logFile, "utf-8").slice(-2000); } catch {}
+      return {
+        content: [{ type: "text" as const, text: `Dev server launched (pid ${child.pid}) but no port detected within ~12s. Recent log:\n\`\`\`\n${logTail || "(no output)"}\n\`\`\`` }],
+        details: { pid: child.pid, logFile, started: true, detected: false },
+      };
     },
   };
 }
