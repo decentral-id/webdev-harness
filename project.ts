@@ -188,10 +188,9 @@ function buildProjectInfo(root: string): ProjectInfo | null {
   const pm = detectPackageManager(root);
 
   // Commands
-  const devBin = hasVitePlus ? "vp" : hasSvelteKit ? "vite" : "vite";
   const devCommand = `${pm} run dev`; // rely on package.json scripts
   const buildCommand = `${pm} run build`;
-  const testCommand = `${pm} ${hasVitePlus ? "run test" : "run test"}`;
+  const testCommand = `${pm} run test`;
   const lintCommand = `${pm} run lint`;
   const formatCommand = `${pm} run format`;
   const typecheckCommand = hasSvelteKit
@@ -422,7 +421,6 @@ function getGitInfo(root: string): GitInfo {
 
     for (const line of status.split("\n").filter(Boolean)) {
       const idx = line.substring(0, 2);
-      const file = line.substring(3);
 
       if (idx[0] !== " " && idx[0] !== "?") stagedCount++;
       if (idx[1] !== " " && idx[1] !== "?") unstagedCount++;

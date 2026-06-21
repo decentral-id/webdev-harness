@@ -89,10 +89,10 @@ If no root `package.json` exists, scans subdirectories (depth 2) for package.jso
 | `get_project_context` | Load AGENTS.md + CONTEXT.md + TODO.md + stack summary |
 | `run_quality_pipeline` | Run typecheck, lint, format, tests. Returns pass/fail per check |
 | `scaffold_svelte_component` | Create Svelte 5 component with TypeScript + Tailwind. Supports page, layout, and component types with props |
-| `check_tailwind_classes` | Validate Tailwind classes against project config. Scans files or accepts class lists |
-| `run_dev_server` | Start/check/restart the dev server. Auto-detects ports |
+| `check_tailwind_classes` | Validate Tailwind classes. Reads **both** v3 (`tailwind.config.*`) and v4 (CSS `@theme` / `@plugin`) config; flags only design tokens that aren't actually defined |
+| `run_dev_server` | Start/check/restart the dev server. Backgrounds the server (detached spawn), logs to `.pi/webdev-harness/dev-server.log`, probes ports over TCP |
 | `explain_type_errors` | Parse TypeScript compiler errors into plain English. Maps 30+ TS error codes to actionable explanations |
-| `organize_imports` | Scan for unused imports, missing imports, duplicate imports. Optional auto-fix |
+| `organize_imports` | Report possibly-unused imports (heuristic). `fix: true` delegates to the project's `eslint --fix` — never deletes import lines itself |
 
 ## Smart Commit (`/commit`)
 
@@ -135,14 +135,23 @@ Unknown codes get a generic explanation based on the error message pattern, plus
 
 ## Quality Pipeline
 
-`run_quality_pipeline` / `/check` runs these in order:
+`run_quality_pipeline`, `/check`, and `/review` share **one** async runner
+(`runChecks` in `tools.ts`) so the logic lives in a single place. Checks run via
+a promisified `exec` — a 120s check no longer blocks the event loop or freezes
+the TUI.
+
+Order:
 
 1. **typecheck** — project-specific command (SvelteKit: `svelte-check`, TS: `tsc --noEmit`)
-2. **lint** — `pnpm run lint` (or npm/yarn)
-3. **format** — `pnpm run format --check` or `prettier --check`
+2. **lint** — `pnpm run lint` (or npm/yarn/bun)
+3. **format** — `pnpm run format --check`, falling back to `prettier --check`.
+   Unformatted code now **fails** the check (the previous `|| echo` fallback that
+   silently reported success was removed).
 4. **test** (opt-in) — `pnpm run test`
 
-Results update the footer and are cached for display.
+When the **tool** runs, results are pushed to the footer over the internal event
+bus (`webdev-harness:check-result`), so the `✓3` / `✗1/3` badge updates whether a
+check came from a slash command or an LLM tool call.
 
 ## Danger Guards
 
@@ -159,6 +168,11 @@ Blocks these operations with a confirmation dialog:
 | Writes to `.env*`, `juno.config.*` | Protected files (secrets/config) |
 | `sudo npm/pnpm install` | Permission issues |
 
+> **Note:** these guards are convenience speed-bumps, not a security boundary.
+> Detection is regex-based and intentionally simple — variants like `rm -fr`,
+> `rm -r -f`, chained commands, or env-prefixed invocations can slip through.
+> Treat them as "are you sure?" prompts, not sandboxing.
+
 ## Post-task Gate
 
 After the agent edits `.ts`/`.svelte`/`.css` files:
@@ -166,6 +180,37 @@ After the agent edits `.ts`/`.svelte`/`.css` files:
 - Sends a steer message suggesting `run_quality_pipeline`
 - Can be disabled with `/workflow off`
 
+## Context Injection
+
+On each project-related prompt the harness conditionally appends context to the
+system prompt:
+
+- **AGENTS.md** — *not* injected. Pi already auto-loads `AGENTS.md` at startup
+  (global `~/.pi/agent/` + parent dirs + cwd). Re-injecting it would duplicate the
+  whole file in context every turn.
+- **CONTEXT.md** — injected for architecture/structure prompts (or long prompts).
+- **TODO.md** — injected for planning/roadmap prompts.
+
+`get_project_context` still loads all of these on demand.
+
+## Performance
+
+- `getProjectInfo` is memoized by project root with a 3s TTL, so the many
+  per-turn / per-tool / per-command calls collapse to one fs+git scan. State-
+  changing events (session start, branch switch, commit) bypass the cache with
+  `{ force: true }` to stay fresh.
+- The quality pipeline runs async (see above), so checks never block the TUI.
+
 ## Integration
 
 Designed to complement **skill-autoloader** — the harness loads project context files, while skill-autoloader loads skill files. The footer integrates skill-autoloader's compact status.
+
+## Development
+
+```bash
+pnpm install        # @earendil-works/pi-coding-agent, pi-tui, typebox, typescript
+pnpm typecheck      # tsc --noEmit (strict)
+```
+
+`tsconfig.json` is `strict` with `noUnusedLocals`/`noUnusedParameters`. The
+extension is loaded directly as TypeScript by Pi — there is no build step.

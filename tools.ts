@@ -12,6 +12,14 @@ import { getProjectInfo, formatStackSummary, type ProjectInfo } from "./project"
 
 const execAsync = promisify(_exec);
 
+// Shared tool-result shape. Annotating each execute() with this keeps TS from
+// inferring `details` from the first (often empty) early-return branch.
+type ToolResult = {
+  content: Array<{ type: "text"; text: string }>;
+  details: Record<string, unknown>;
+  terminate?: boolean;
+};
+
 // ── Footer event bridge ────────────────────────────────────────────────────
 // Tools receive `ctx`, not `pi`, so they can't touch footer state directly.
 // They emit on the pi event bus; index.ts listens and updates the footer.
@@ -221,7 +229,7 @@ export function getProjectContextTool() {
     description:
       "Read the project's AGENTS.md, CONTEXT.md, TODO.md, and README.md files, plus a stack summary. Use this at the start of any task to understand the project's conventions, architecture, and current status.",
     parameters: Type.Object({}),
-    async execute(_toolCallId: string, _params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext) {
+    async execute(_toolCallId: string, _params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
       const info = getProjectInfo(ctx.cwd);
       if (!info) {
         return {
@@ -276,7 +284,7 @@ export function runQualityPipelineTool(pi: ExtensionAPI) {
         })
       ),
     }),
-    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext) {
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
       const info = getProjectInfo(ctx.cwd);
       if (!info) {
         return {
@@ -366,7 +374,7 @@ export function scaffoldSvelteComponentTool() {
         Type.Boolean({ description: "Include Tailwind classes in the template. Default: auto-detect." })
       ),
     }),
-    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext) {
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
       const info = getProjectInfo(ctx.cwd);
       const useTailwind = params.hasTailwind ?? info?.stack.hasTailwind ?? true;
       const componentType = params.type ?? "component";
@@ -385,7 +393,6 @@ export function scaffoldSvelteComponentTool() {
 
       // Generate props interface
       let propsBlock = "";
-      let propsDestructure = "";
       if (params.props?.length > 0) {
         const propLines = params.props.map((p: any) => {
           const opt = p.optional ? "?" : "";
@@ -393,7 +400,6 @@ export function scaffoldSvelteComponentTool() {
           return `  ${p.name}${opt}: ${p.type}${def};`;
         });
         propsBlock = `\ninterface Props {\n${propLines.join("\n")}\n}\n\nlet { ${params.props.map((p: any) => `${p.name}${p.optional ? " = undefined" : ""}`).join(", ")} }: Props = $props();`;
-        propsDestructure = params.props.map((p: any) => p.name).join(", ");
       }
 
       // Generate the component
@@ -478,7 +484,7 @@ export function checkTailwindClassesTool() {
         })
       ),
     }),
-    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext) {
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
       const info = getProjectInfo(ctx.cwd);
       if (!info?.stack.hasTailwind) {
         return {
@@ -620,7 +626,7 @@ export function runDevServerTool(pi: ExtensionAPI) {
         description: "Check status, start the dev server, or restart it.",
       }),
     }),
-    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext) {
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
       const info = getProjectInfo(ctx.cwd);
       if (!info) {
         return {
@@ -826,7 +832,7 @@ export function explainTypeErrorsTool() {
         })
       ),
     }),
-    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, _ctx: ExtensionContext) {
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, _onUpdate: any, _ctx: ExtensionContext): Promise<ToolResult> {
       const errors = params.errors;
       const fileFilter = params.file;
 
@@ -929,7 +935,7 @@ export function organizeImportsTool() {
         })
       ),
     }),
-    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext) {
+    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
       const { existsSync, readFileSync } = await import("node:fs");
       const { join } = await import("node:path");
       const { execSync } = await import("node:child_process");

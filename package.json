@@ -1,0 +1,17 @@
+{
+  "name": "webdev-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pi extension: webdev workflow harness — project detection, quality pipeline, component scaffolding, danger guards, and a themed status footer.",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "@types/node": "*",
+    "typebox": "*",
+    "typescript": "*"
+  }
+}

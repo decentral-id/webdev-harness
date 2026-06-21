@@ -293,7 +293,7 @@ export default function (pi: ExtensionAPI) {
     // Restore quality gate preference from session
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type === "custom" && entry.customType === "webdev-harness-state") {
-        state.qualityGateEnabled = entry.data?.qualityGateEnabled ?? true;
+        state.qualityGateEnabled = (entry.data as any)?.qualityGateEnabled ?? true;
       }
     }
 
@@ -315,7 +315,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── Track thinking level changes ────────────────────────────────────
   pi.on("thinking_level_select", async (event, _ctx) => {
-    state.thinkingLevel = event.level ?? event.thinkingLevel ?? "off";
+    state.thinkingLevel = event.level ?? "off";
     refreshFooter();
   });
 
@@ -464,7 +464,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName === "bash") {
-      const command: string = event.input?.command ?? "";
+      const command: string = (event.input as any)?.command ?? "";
 
       const dangerous = [
         { pattern: /\brm\s+-rf\b/, message: "`rm -rf` is destructive" },
@@ -494,7 +494,7 @@ export default function (pi: ExtensionAPI) {
 
     // Guard: protected files
     if (event.toolName === "write" || event.toolName === "edit") {
-      const path: string | undefined = event.input?.path;
+      const path: string | undefined = (event.input as any)?.path;
       if (!path) return;
 
       const protectedFiles = [
@@ -516,7 +516,7 @@ export default function (pi: ExtensionAPI) {
 
     // Guard: sudo install
     if (event.toolName === "bash") {
-      const command: string = event.input?.command ?? "";
+      const command: string = (event.input as any)?.command ?? "";
       if (
         /\b(sudo\s+)?(npm|pnpm|yarn|bun)\s+(install|add|i)\b/.test(command) &&
         /\bsudo\b/.test(command)
@@ -537,7 +537,7 @@ export default function (pi: ExtensionAPI) {
     if (event.isError) return;
     if (event.toolName !== "write" && event.toolName !== "edit") return;
 
-    const path: string | undefined = event.input?.path;
+    const path: string | undefined = (event.input as any)?.path;
     if (!path) return;
 
     const codeExts = [".ts", ".tsx", ".svelte", ".js", ".jsx", ".css", ".html", ".json"];
