@@ -1041,15 +1041,9 @@ function buildContextInjection(info: ProjectInfo, prompt: string): string {
 
   if (!isProjectRelated) return "";
 
-  // Always inject AGENTS.md
-  if (info.contextFiles.agentsMd) {
-    blocks.push(
-      "---",
-      "## Project Guidelines (AGENTS.md)",
-      info.contextFiles.agentsMd,
-      "---",
-    );
-  }
+  // NOTE: AGENTS.md is NOT injected here — Pi already auto-loads it at startup
+  // (global ~/.pi/agent/ + parent dirs + cwd) into the system prompt. Injecting
+  // it again would duplicate the whole file in context every turn.
 
   // Inject CONTEXT.md for architecture/project-related prompts
   if (info.contextFiles.contextMd) {
