@@ -15,7 +15,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { registerAllTools } from "./tools";
+import { registerAllTools, runChecks } from "./tools";
 import {
   getProjectInfo,
   formatStackSummary,
@@ -678,33 +678,10 @@ export default function (pi: ExtensionAPI) {
 
       const includeTests = args.trim() === "test" || args.includes("--test");
 
-      const { execSync } = await import("node:child_process");
+      const checkList = ["typecheck", "lint", "format"];
+      if (includeTests) checkList.push("test");
 
-      const checks: Array<{ name: string; passed: boolean; duration: number }> = [];
-
-      const run = (name: string, cmd: string) => {
-        const start = Date.now();
-        try {
-          execSync(cmd, {
-            cwd: info.root,
-            encoding: "utf-8",
-            timeout: 120_000,
-            maxBuffer: 5 * 1024 * 1024,
-            stdio: ["pipe", "pipe", "pipe"],
-          });
-          checks.push({ name, passed: true, duration: Date.now() - start });
-        } catch {
-          checks.push({ name, passed: false, duration: Date.now() - start });
-        }
-      };
-
-      run("typecheck", info.typecheckCommand);
-      run("lint", info.lintCommand);
-      run("format", `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte}"`);
-
-      if (includeTests) {
-        run("test", info.testCommand);
-      }
+      const checks = await runChecks(info, checkList);
 
       const allPassed = checks.every((c) => c.passed);
       const failedCount = checks.filter((c) => !c.passed).length;
@@ -726,7 +703,7 @@ export default function (pi: ExtensionAPI) {
 
       const lines = checks.map((c) => {
         const icon = c.passed ? ICONS.checkPass : ICONS.checkFail;
-        return `${icon} **${c.name}** (${(c.duration / 1000).toFixed(1)}s)`;
+        return `${icon} **${c.check}** (${(c.duration / 1000).toFixed(1)}s)`;
       });
 
       ctx.ui.notify(lines.join("\n"), allPassed ? "info" : "error");
@@ -972,17 +949,7 @@ export default function (pi: ExtensionAPI) {
 
       if (!skipChecks) {
         ctx.ui.setStatus("check-result", "Running...");
-        const checks: Array<{ name: string; passed: boolean; duration: number }> = [];
-        const run = (name: string, cmd: string) => {
-          const start = Date.now();
-          try {
-            execSync(cmd, { cwd: info.root, encoding: "utf-8", timeout: 120_000, maxBuffer: 5*1024*1024, stdio: ["pipe","pipe","pipe"] });
-            checks.push({ name, passed: true, duration: Date.now() - start });
-          } catch { checks.push({ name, passed: false, duration: Date.now() - start }); }
-        };
-        run("typecheck", info.typecheckCommand);
-        run("lint", info.lintCommand);
-        run("format", `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte}"`);
+        const checks = await runChecks(info, ["typecheck", "lint", "format"]);
 
         const allPassed = checks.every(c => c.passed);
         const failed = checks.filter(c => !c.passed).length;
@@ -990,7 +957,7 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.setStatus("check-result", allPassed ? `${ICONS.checkPass} ${checks.length}/${checks.length}` : `${ICONS.checkFail} ${failed}/${checks.length}`);
         refreshFooter();
 
-        const lines = checks.map(c => `${c.passed ? ICONS.checkPass : ICONS.checkFail} **${c.name}** (${(c.duration/1000).toFixed(1)}s)`);
+        const lines = checks.map(c => `${c.passed ? ICONS.checkPass : ICONS.checkFail} **${c.check}** (${(c.duration/1000).toFixed(1)}s)`);
         ctx.ui.notify(`### Quality Checks\n${lines.join("\n")}`, allPassed ? "info" : "error");
 
         if (!allPassed) {

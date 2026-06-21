@@ -3,10 +3,80 @@
  */
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { execSync } from "node:child_process";
+import { execSync, exec as _exec } from "node:child_process";
+import { promisify } from "node:util";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { getProjectInfo, formatStackSummary, type ProjectInfo } from "./project";
+
+const execAsync = promisify(_exec);
+
+// ── Shared quality-check runner ────────────────────────────────────────────
+// Used by run_quality_pipeline (tool) and the /check, /review commands so the
+// check logic lives in exactly one place. Async (promisified exec) so a 120s
+// check never blocks the event loop / freezes the TUI.
+
+export interface CheckResult {
+  check: string;
+  passed: boolean;
+  output: string;
+  duration: number;
+}
+
+/** Resolve the shell command for a given check, or null if unknown. */
+export function checkCommand(info: ProjectInfo, check: string): string | null {
+  switch (check) {
+    case "typecheck":
+      return info.typecheckCommand;
+    case "lint":
+      return info.lintCommand;
+    case "format":
+      return `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte,js}"`;
+    case "test":
+      return info.testCommand;
+    default:
+      return null;
+  }
+}
+
+/** Run the given checks sequentially without blocking the event loop. */
+export async function runChecks(
+  info: ProjectInfo,
+  checks: string[],
+  onProgress?: (check: string) => void,
+): Promise<CheckResult[]> {
+  const results: CheckResult[] = [];
+  for (const check of checks) {
+    const command = checkCommand(info, check);
+    if (!command) continue;
+    onProgress?.(check);
+    const start = Date.now();
+    try {
+      const { stdout } = await execAsync(command, {
+        cwd: info.root,
+        encoding: "utf-8",
+        timeout: 120_000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      results.push({
+        check,
+        passed: true,
+        output: (stdout || "").slice(-3000) || "(no output)",
+        duration: Date.now() - start,
+      });
+    } catch (e: any) {
+      const stderr = e.stderr?.toString() ?? "";
+      const stdout = e.stdout?.toString() ?? "";
+      results.push({
+        check,
+        passed: false,
+        output: (stderr + stdout).slice(-5000) || e.message || "Unknown error",
+        duration: Date.now() - start,
+      });
+    }
+  }
+  return results;
+}
 
 // ── Tool: get_project_context ──────────────────────────────────────────────
 
@@ -81,61 +151,17 @@ export function runQualityPipelineTool() {
         };
       }
 
-      const checks = params.checks ?? ["typecheck", "lint", "format"];
+      const checks: string[] = params.checks ?? ["typecheck", "lint", "format"];
       const includeTests = params.includeTests ?? false;
-      const results: Array<{ check: string; passed: boolean; output: string; duration: number }> = [];
 
-      const runCommand = (label: string, command: string): { passed: boolean; output: string; duration: number } => {
-        const start = Date.now();
-        try {
-          const output = execSync(command, {
-            cwd: info.root,
-            encoding: "utf-8",
-            timeout: 120_000,
-            maxBuffer: 10 * 1024 * 1024,
-            stdio: ["pipe", "pipe", "pipe"],
-          });
-          const duration = Date.now() - start;
-          return { passed: true, output: output.slice(-3000) || "(no output)", duration };
-        } catch (e: any) {
-          const duration = Date.now() - start;
-          const stderr = e.stderr?.toString() ?? "";
-          const stdout = e.stdout?.toString() ?? "";
-          return { passed: false, output: (stderr + stdout).slice(-5000) || e.message || "Unknown error", duration };
-        }
-      };
+      const allChecks = [...checks];
+      if (includeTests && !allChecks.includes("test")) allChecks.push("test");
 
       onUpdate?.({ content: [{ type: "text", text: "Running quality checks..." }] });
 
-      for (const check of checks) {
-        onUpdate?.({ content: [{ type: "text", text: `Running ${check}...` }] });
-
-        let command: string;
-        switch (check) {
-          case "typecheck":
-            command = info.typecheckCommand;
-            break;
-          case "lint":
-            command = info.lintCommand;
-            break;
-          case "format":
-            command = `${info.packageManager} run format --check 2>/dev/null || prettier --check "src/**/*.{ts,svelte,js}"`;
-            break;
-          case "test":
-            command = info.testCommand;
-            break;
-          default:
-            continue;
-        }
-
-        const result = runCommand(check, command);
-        results.push({ check, ...result });
-      }
-
-      if (includeTests && !checks.includes("test")) {
-        const result = runCommand("test", info.testCommand);
-        results.push({ check: "test", ...result });
-      }
+      const results = await runChecks(info, allChecks, (c) =>
+        onUpdate?.({ content: [{ type: "text", text: `Running ${c}...` }] }),
+      );
 
       const allPassed = results.every((r) => r.passed);
       const summary = results
