@@ -898,12 +898,12 @@ export default function (pi: ExtensionAPI) {
       }
 
       let diffStat: string;
-      let diffFiles: string;
+      let nameStatus: string;
       try {
         diffStat = execSync("git diff --cached --stat", {
           cwd: info.root, encoding: "utf-8", timeout: 5000,
         }).trim();
-        diffFiles = execSync("git diff --cached --name-only", {
+        nameStatus = execSync("git diff --cached --name-status", {
           cwd: info.root, encoding: "utf-8", timeout: 5000,
         }).trim();
       } catch {
@@ -916,7 +916,20 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      const commitMsg = generateCommitMessage(diffFiles, diffStat);
+      // Parse `name-status` lines ("A\tpath", "M\tpath", "R100\told\tnew") into a
+      // clean file list plus the set of newly-added files (status starts with A).
+      const diffFiles: string[] = [];
+      const addedFiles = new Set<string>();
+      for (const line of nameStatus.split("\n").filter(Boolean)) {
+        const cols = line.split("\t");
+        const status = cols[0];
+        const path = cols[cols.length - 1]; // last col = current path (handles renames)
+        if (!path) continue;
+        diffFiles.push(path);
+        if (status.startsWith("A")) addedFiles.add(path);
+      }
+
+      const commitMsg = generateCommitMessage(diffFiles, addedFiles);
 
       const preview = [
         "### Changes to commit",
@@ -1064,12 +1077,13 @@ function buildContextInjection(info: ProjectInfo, prompt: string): string {
  * Generate a conventional commit message from changed files and diff stats.
  * Determines type (feat/fix/refactor/etc.) and scope from file paths.
  */
-function generateCommitMessage(diffFiles: string, diffStat: string): string {
-  const files = diffFiles.split("\n").filter(Boolean);
-
+function generateCommitMessage(
+  files: string[],
+  addedFiles: Set<string> = new Set(),
+): string {
   // Determine type from file changes
   let type = "chore";
-  const newFiles = files.filter((f) => diffStat.includes(f + " |") && diffStat.includes("Bin 0"));
+  const newFiles = files.filter((f) => addedFiles.has(f));
   const newRoutes = files.filter((f) => f.includes("/routes/") && !f.includes("/components/"));
   const testFiles = files.filter((f) => /\.(test|spec)\.(ts|js|svelte)$/.test(f));
   const configFiles = files.filter((f) =>
