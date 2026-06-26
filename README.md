@@ -1,18 +1,32 @@
 # WebDev Workflow Harness
 
-A Pi extension that orchestrates your development workflow. Auto-detects project type, provides quality tools, guards dangerous operations, and shows a themed status footer.
+A Pi **package** bundling two extensions that orchestrate your development
+workflow: the **harness** (project detection, quality tools, danger guards,
+themed footer) and the **skill auto-loader** (loads relevant skill files based
+on what you're working on).
 
 ## Quick start
 
-Drop the `webdev-harness/` directory in `~/.pi/agent/extensions/` — it loads automatically.
+It's a local Pi package. Add its path to `packages` in `~/.pi/agent/settings.json`:
+
+```json
+{ "packages": ["/home/you/.pi/packages/webdev-harness"] }
+```
+
+Pi reads `package.json` → `pi.extensions` and loads both extensions
+automatically. No build step — Pi runs the TypeScript directly.
 
 ## Structure
 
 ```
-webdev-harness/
-├── index.ts      — Entry point: events, footer, commands, danger guards
-├── project.ts    — Project detection: stack, git, package manager, monorepo
-├── tools.ts      — LLM-callable tools (7 tools)
+webdev-harness/              — Pi package + git repo (single, self-contained)
+├── package.json             — pi manifest: extensions = ["./harness", "./skill-autoloader.ts"]
+├── harness/
+│   ├── index.ts             — Entry: events, footer, commands, danger guards
+│   ├── tools.ts             — LLM-callable tools (7 tools)
+│   └── project.ts           — Project detection: stack, git, package manager, monorepo
+├── skill-autoloader.ts      — Second extension: context-aware skill loading
+├── skill-autoloader.md      — Auto-loader docs
 └── README.md
 ```
 
@@ -201,9 +215,19 @@ system prompt:
   `{ force: true }` to stay fresh.
 - The quality pipeline runs async (see above), so checks never block the TUI.
 
-## Integration
+## Skill Auto-Loader
 
-Designed to complement **skill-autoloader** — the harness loads project context files, while skill-autoloader loads skill files. The footer integrates skill-autoloader's compact status.
+The package's second extension (`skill-autoloader.ts`). Detects what you're
+working on — prompt keywords, file types, `package.json` deps — and injects
+instructions telling the model to read the relevant `SKILL.md` before editing.
+Each skill is injected at most once per session (token-aware). See
+[`skill-autoloader.md`](./skill-autoloader.md) for the trigger table and the
+`/skills` / `/skill-autoloader` commands.
+
+The two extensions cooperate: the harness loads project **context** files, the
+auto-loader loads **skill** files, and the harness footer renders the
+auto-loader's compact `ON ✓5` status. They share a TTL-cached `package.json`
+read so the per-turn fs work stays at one scan each.
 
 ## Development
 
