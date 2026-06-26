@@ -1,9 +1,14 @@
 {
   "name": "webdev-harness",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Pi extension: webdev workflow harness — project detection, quality pipeline, component scaffolding, danger guards, and a themed status footer.",
+  "description": "Pi extension: webdev workflow harness — project detection, quality pipeline, component scaffolding, danger guards, themed status footer, and skill auto-loader.",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./harness", "./skill-autoloader.ts"],
+    "skills": []
+  },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },
