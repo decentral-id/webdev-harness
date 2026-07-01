@@ -3,10 +3,9 @@
  */
 import type { ExtensionContext, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { exec as _exec, spawn } from "node:child_process";
+import { exec as _exec } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync, closeSync } from "node:fs";
-import { connect } from "node:net";
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { getProjectInfo, formatStackSummary, type ProjectInfo } from "./project";
 
@@ -20,22 +19,8 @@ type ToolResult = {
   terminate?: boolean;
 };
 
-// ── Footer event bridge ────────────────────────────────────────────────────
-// Tools receive `ctx`, not `pi`, so they can't touch footer state directly.
-// They emit on the pi event bus; index.ts listens and updates the footer.
-export const EV_DEV_SERVER = "webdev-harness:dev-server";
-export const EV_CHECK_RESULT = "webdev-harness:check-result";
-
-function emitEvent(pi: ExtensionAPI, name: string, payload: unknown): void {
-  try {
-    (pi as any).events?.emit?.(name, payload);
-  } catch {
-    /* event bus unavailable — footer just won't update */
-  }
-}
-
 // ── Shared quality-check runner ────────────────────────────────────────────
-// Used by run_quality_pipeline (tool) and the /check, /review commands so the
+// Used by /check, /review commands so the check logic lives in exactly one
 // check logic lives in exactly one place. Async (promisified exec) so a 120s
 // check never blocks the event loop / freezes the TUI.
 
@@ -99,42 +84,6 @@ export async function runChecks(
     }
   }
   return results;
-}
-
-// ── Dev-server helpers ─────────────────────────────────────────────────────
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** TCP-probe a localhost port. Non-blocking; works where lsof/ss are absent (WSL). */
-function probePort(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const sock = connect({ host: "127.0.0.1", port });
-    let settled = false;
-    const done = (v: boolean) => {
-      if (settled) return;
-      settled = true;
-      sock.destroy();
-      resolve(v);
-    };
-    sock.setTimeout(400);
-    sock.once("connect", () => done(true));
-    sock.once("timeout", () => done(false));
-    sock.once("error", () => done(false));
-  });
-}
-
-/** Return the first common dev-server port that accepts a connection. */
-async function findRunningPort(
-  ports: number[],
-): Promise<{ running: boolean; url: string; port: number }> {
-  for (const port of ports) {
-    if (await probePort(port)) {
-      return { running: true, url: `http://localhost:${port}`, port };
-    }
-  }
-  return { running: false, url: "", port: 0 };
 }
 
 // ── Tailwind config resolution (v3 JS config + v4 CSS @theme) ──────────────
@@ -254,84 +203,6 @@ export function getProjectContextTool() {
       return {
         content: [{ type: "text" as const, text: sections.join("\n") }],
         details: { info },
-      };
-    },
-  };
-}
-
-// ── Tool: run_quality_pipeline ─────────────────────────────────────────────
-
-export function runQualityPipelineTool(pi: ExtensionAPI) {
-  return {
-    name: "run_quality_pipeline",
-    label: "Run Quality Pipeline",
-    description:
-      "Run the project's quality checks: type checking, linting, formatting check, and optionally tests. Run this after making code changes to verify everything passes.",
-    parameters: Type.Object({
-      checks: Type.Optional(
-        Type.Array(Type.Union([
-          Type.Literal("typecheck"),
-          Type.Literal("lint"),
-          Type.Literal("format"),
-          Type.Literal("test"),
-        ]), {
-          description: "Which checks to run. Defaults to all except test.",
-        })
-      ),
-      includeTests: Type.Optional(
-        Type.Boolean({
-          description: "Also run the test suite. Default: false.",
-        })
-      ),
-    }),
-    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
-      const info = getProjectInfo(ctx.cwd);
-      if (!info) {
-        return {
-          content: [{ type: "text" as const, text: "No project found." }],
-          details: {},
-        };
-      }
-
-      const checks: string[] = params.checks ?? ["typecheck", "lint", "format"];
-      const includeTests = params.includeTests ?? false;
-
-      const allChecks = [...checks];
-      if (includeTests && !allChecks.includes("test")) allChecks.push("test");
-
-      onUpdate?.({ content: [{ type: "text", text: "Running quality checks..." }] });
-
-      const results = await runChecks(info, allChecks, (c) =>
-        onUpdate?.({ content: [{ type: "text", text: `Running ${c}...` }] }),
-      );
-
-      const allPassed = results.every((r) => r.passed);
-      emitEvent(pi, EV_CHECK_RESULT, {
-        allPassed,
-        total: results.length,
-        failed: results.filter((r) => !r.passed).length,
-      });
-      const summary = results
-        .map((r) => {
-          const icon = r.passed ? "✅" : "❌";
-          const ms = `${(r.duration / 1000).toFixed(1)}s`;
-          return `${icon} **${r.check}** (${ms})`;
-        })
-        .join("\n");
-
-      const details = results
-        .filter((r) => !r.passed)
-        .map((r) => `### ${r.check} output:\n\`\`\`\n${r.output}\n\`\`\``)
-        .join("\n\n");
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `${allPassed ? "✅ All checks passed!" : "❌ Some checks failed."}\n\n${summary}${details ? "\n\n" + details : ""}`,
-          },
-        ],
-        details: { allPassed, results },
       };
     },
   };
@@ -609,118 +480,6 @@ export function checkTailwindClassesTool() {
   };
 }
 
-// ── Tool: run_dev_server ───────────────────────────────────────────────────
-
-export function runDevServerTool(pi: ExtensionAPI) {
-  return {
-    name: "run_dev_server",
-    label: "Run Dev Server",
-    description:
-      "Start or check the status of the project's development server. Returns the URL where the app is running.",
-    parameters: Type.Object({
-      action: Type.Union([
-        Type.Literal("check"),
-        Type.Literal("start"),
-        Type.Literal("restart"),
-      ], {
-        description: "Check status, start the dev server, or restart it.",
-      }),
-    }),
-    async execute(_toolCallId: string, params: any, _signal: AbortSignal | undefined, onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
-      const info = getProjectInfo(ctx.cwd);
-      if (!info) {
-        return {
-          content: [{ type: "text" as const, text: "No project found." }],
-          details: {},
-        };
-      }
-
-      const ports = [5173, 5174, 5175, 3000, 3001, 4173];
-      const pidFile = join(info.root, ".pi", "webdev-harness", "dev-server.pid");
-      const logFile = join(info.root, ".pi", "webdev-harness", "dev-server.log");
-
-      const status = await findRunningPort(ports);
-      emitEvent(pi, EV_DEV_SERVER, { running: status.running, port: status.port });
-
-      if (params.action === "check") {
-        return status.running
-          ? { content: [{ type: "text" as const, text: `Dev server is running at ${status.url}` }], details: status }
-          : { content: [{ type: "text" as const, text: "Dev server is not running." }], details: status };
-      }
-
-      if (params.action === "start" && status.running) {
-        return {
-          content: [{ type: "text" as const, text: `Dev server is already running at ${status.url}` }],
-          details: status,
-        };
-      }
-
-      // restart: terminate the previously-spawned server (whole process group).
-      if (params.action === "restart") {
-        try {
-          const pid = parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
-          if (pid) process.kill(-pid, "SIGTERM");
-          await delay(500);
-        } catch {
-          /* no prior pid, or already dead */
-        }
-      }
-
-      onUpdate?.({ content: [{ type: "text", text: `Starting dev server: ${info.devCommand}` }] });
-
-      // Background the server: detached + unref so it outlives this tool call.
-      // stdout/stderr go to a log file we can tail; the port poll confirms it came up.
-      const [cmd, ...cmdArgs] = info.devCommand.split(/\s+/);
-      mkdirSync(dirname(logFile), { recursive: true });
-      const out = openSync(logFile, "a");
-      let child;
-      try {
-        child = spawn(cmd, cmdArgs, {
-          cwd: info.root,
-          detached: true,
-          stdio: ["ignore", out, out],
-        });
-      } catch (e: any) {
-        closeSync(out);
-        return {
-          content: [{ type: "text" as const, text: `Failed to start dev server (\`${cmd}\`): ${e?.message ?? e}` }],
-          details: { error: String(e) },
-        };
-      }
-      child.unref();
-      closeSync(out); // child holds its own dup of the fd
-      if (child.pid) {
-        try { writeFileSync(pidFile, String(child.pid), "utf-8"); } catch {}
-      }
-
-      // Poll for the server to accept connections (up to ~12s).
-      let up = { running: false, url: "", port: 0 };
-      for (let i = 0; i < 24; i++) {
-        await delay(500);
-        up = await findRunningPort(ports);
-        if (up.running) break;
-      }
-
-      emitEvent(pi, EV_DEV_SERVER, { running: up.running, port: up.port });
-
-      if (up.running) {
-        return {
-          content: [{ type: "text" as const, text: `Dev server started at ${up.url} (pid ${child.pid}, logs: .pi/webdev-harness/dev-server.log)` }],
-          details: { ...up, pid: child.pid, logFile },
-        };
-      }
-
-      // No port yet — surface the log tail to help diagnose a crash/slow boot.
-      let logTail = "";
-      try { logTail = readFileSync(logFile, "utf-8").slice(-2000); } catch {}
-      return {
-        content: [{ type: "text" as const, text: `Dev server launched (pid ${child.pid}) but no port detected within ~12s. Recent log:\n\`\`\`\n${logTail || "(no output)"}\n\`\`\`` }],
-        details: { pid: child.pid, logFile, started: true, detected: false },
-      };
-    },
-  };
-}
-
 // ── Tool: explain_type_errors ───────────────────────────────────────────────
 
 /**
@@ -824,7 +583,7 @@ export function explainTypeErrorsTool() {
       "Pass the raw output from `tsc --noEmit` or `svelte-check` to get human-readable explanations for each error.",
     parameters: Type.Object({
       errors: Type.String({
-        description: "Raw TypeScript error output (from tsc, svelte-check, or run_quality_pipeline)",
+        description: "Raw TypeScript error output (from tsc, svelte-check, or /check)",
       }),
       file: Type.Optional(
         Type.String({
@@ -1181,10 +940,8 @@ function escapeRegex(s: string): string {
 
 export function registerAllTools(pi: ExtensionAPI) {
   pi.registerTool(getProjectContextTool());
-  pi.registerTool(runQualityPipelineTool(pi));
   pi.registerTool(scaffoldSvelteComponentTool());
   pi.registerTool(checkTailwindClassesTool());
-  pi.registerTool(runDevServerTool(pi));
   pi.registerTool(explainTypeErrorsTool());
   pi.registerTool(organizeImportsTool());
 }

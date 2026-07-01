@@ -15,7 +15,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { registerAllTools, runChecks, EV_DEV_SERVER, EV_CHECK_RESULT } from "./tools";
+import { registerAllTools, runChecks } from "./tools";
 import {
   getProjectInfo,
   formatStackSummary,
@@ -30,8 +30,6 @@ interface FooterState {
   projectInfo: ProjectInfo | null;
   qualityGateEnabled: boolean;
   lastCheckResult: { allPassed: boolean; total: number; failed: number } | null;
-  devServerRunning: boolean;
-  devServerPort: number | null;
   thinkingLevel: string;
   modelId: string;
   modelProvider: string;
@@ -57,8 +55,6 @@ const ICONS = {
   gitClean: "",     // no indicator for clean
   checkPass: "✓",   // checkmark
   checkFail: "✗",   // cross
-  devOn: "●",       // filled circle = running
-  devOff: "○",      // hollow circle = stopped
   gateOn: "🛡",     // shield = gate on
   gateOff: "⏸",    // pause = gate off
   separator: "·",   // middle dot
@@ -142,13 +138,6 @@ function buildFooterLine(
     } else {
       segments.push(theme.fg("error", `${ICONS.checkFail}${r.failed}/${r.total}`));
     }
-  }
-
-  // ── Dev server ──────────────────────────────────────────────────────
-  if (state.devServerRunning && state.devServerPort) {
-    segments.push(theme.fg("accent", `${ICONS.devOn}:${state.devServerPort}`));
-  } else if (info?.stack.hasVitePlus || info?.stack.framework === "sveltekit") {
-    segments.push(theme.fg("muted", ICONS.devOff));
   }
 
   // ── Extension statuses (skill-autoloader, etc.) ─────────────────────
@@ -249,8 +238,6 @@ export default function (pi: ExtensionAPI) {
     projectInfo: null,
     qualityGateEnabled: true,
     lastCheckResult: null,
-    devServerRunning: false,
-    devServerPort: null,
     thinkingLevel: "off",
     modelId: "",
     modelProvider: "",
@@ -264,24 +251,6 @@ export default function (pi: ExtensionAPI) {
   // ── Register Tools ─────────────────────────────────────────────────────
   registerAllTools(pi);
 
-  // ── Footer bridge: tools emit on the event bus; reflect into footer state ──
-  try {
-    (pi as any).events?.on?.(EV_DEV_SERVER, (d: any) => {
-      state.devServerRunning = !!d?.running;
-      state.devServerPort = d?.port || null;
-      refreshFooter();
-    });
-    (pi as any).events?.on?.(EV_CHECK_RESULT, (d: any) => {
-      state.lastCheckResult = {
-        allPassed: !!d?.allPassed,
-        total: d?.total ?? 0,
-        failed: d?.failed ?? 0,
-      };
-      refreshFooter();
-    });
-  } catch {
-    /* event bus unavailable — footer just won't auto-update from tools */
-  }
 
   // ═══════════════════════════════════════════════════════════════════════
   // Session Events
@@ -308,8 +277,6 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", async (_event, _ctx) => {
     state.projectInfo = null;
     state.lastCheckResult = null;
-    state.devServerRunning = false;
-    state.devServerPort = null;
     filesChangedThisTurn.clear();
   });
 
@@ -448,7 +415,7 @@ export default function (pi: ExtensionAPI) {
             `[Workflow] You changed ${files.length} file(s):`,
             changedList,
             "",
-            `Consider running \`run_quality_pipeline\` to verify typecheck, lint, and format.`,
+            `Consider running \`/check\` to verify typecheck, lint, and format.`,
             `If everything passes, suggest a commit.`,
           ].join("\n"),
           display: false,
@@ -661,10 +628,8 @@ export default function (pi: ExtensionAPI) {
         "",
         "### Available Tools (LLM can call)",
         "  `get_project_context` — Load all project context files",
-        "  `run_quality_pipeline` — Run typecheck, lint, format, tests",
         "  `scaffold_svelte_component` — Create new Svelte component",
         "  `check_tailwind_classes` — Validate Tailwind classes",
-        "  `run_dev_server` — Start/check dev server",
         "  `explain_type_errors` — Parse TS errors into plain English",
         "  `organize_imports` — Find/fix unused imports",
         "",
