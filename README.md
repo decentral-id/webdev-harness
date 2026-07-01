@@ -23,7 +23,7 @@ webdev-harness/              — Pi package + git repo (single, self-contained)
 ├── package.json             — pi manifest: extensions = ["./harness", "./skill-autoloader.ts"]
 ├── harness/
 │   ├── index.ts             — Entry: events, footer, commands, danger guards
-│   ├── tools.ts             — LLM-callable tools (7 tools)
+│   ├── tools.ts             — LLM-callable tools (5 tools)
 │   └── project.ts           — Project detection: stack, git, package manager, monorepo
 ├── skill-autoloader.ts      — Second extension: context-aware skill loading
 ├── skill-autoloader.md      — Auto-loader docs
@@ -101,10 +101,8 @@ If no root `package.json` exists, scans subdirectories (depth 2) for package.jso
 | Tool | What it does |
 |------|-------------|
 | `get_project_context` | Load AGENTS.md + CONTEXT.md + TODO.md + stack summary |
-| `run_quality_pipeline` | Run typecheck, lint, format, tests. Returns pass/fail per check |
 | `scaffold_svelte_component` | Create Svelte 5 component with TypeScript + Tailwind. Supports page, layout, and component types with props |
 | `check_tailwind_classes` | Validate Tailwind classes. Reads **both** v3 (`tailwind.config.*`) and v4 (CSS `@theme` / `@plugin`) config; flags only design tokens that aren't actually defined |
-| `run_dev_server` | Start/check/restart the dev server. Backgrounds the server (detached spawn), logs to `.pi/webdev-harness/dev-server.log`, probes ports over TCP |
 | `explain_type_errors` | Parse TypeScript compiler errors into plain English. Maps 30+ TS error codes to actionable explanations |
 | `organize_imports` | Report possibly-unused imports (heuristic). `fix: true` delegates to the project's `eslint --fix` — never deletes import lines itself |
 
@@ -149,7 +147,7 @@ Unknown codes get a generic explanation based on the error message pattern, plus
 
 ## Quality Pipeline
 
-`run_quality_pipeline`, `/check`, and `/review` share **one** async runner
+`/check` and `/review` share **one** async runner
 (`runChecks` in `tools.ts`) so the logic lives in a single place. Checks run via
 a promisified `exec` — a 120s check no longer blocks the event loop or freezes
 the TUI.
@@ -163,9 +161,8 @@ Order:
    silently reported success was removed).
 4. **test** (opt-in) — `pnpm run test`
 
-When the **tool** runs, results are pushed to the footer over the internal event
-bus (`webdev-harness:check-result`), so the `✓3` / `✗1/3` badge updates whether a
-check came from a slash command or an LLM tool call.
+When a check runs (from a slash command or `turn_end` quality gate), results
+update the footer status line, so the `✓3` / `✗1/3` badge stays current.
 
 ## Danger Guards
 

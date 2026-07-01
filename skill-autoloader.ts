@@ -24,6 +24,10 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
+/** Emitted by skill-autoloader when it loads/suppresses skills.
+ *  Harness listens to update footer status. */
+const EVT_SKILLS_CHANGED = "skill-autoloader:skills-changed";
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
 // ═══════════════════════════════════════════════════════════════════════════
@@ -461,6 +465,7 @@ export default function (pi: ExtensionAPI) {
   function updateStatusBar(ctx: { ui: { setStatus: (k: string, v: string) => void } }) {
     if (!enabled) {
       ctx.ui.setStatus("auto-skills", "OFF");
+      pi.events.emit(EVT_SKILLS_CHANGED, "OFF");
       return;
     }
 
@@ -469,21 +474,63 @@ export default function (pi: ExtensionAPI) {
     const loaded = allActive.filter((s) => loadedSkills.has(s.skill));
     const total = allActive.length;
 
+    let statusStr: string;
     if (total === 0) {
-      ctx.ui.setStatus("auto-skills", "ON");
+      statusStr = "ON";
     } else if (loaded.length === 0) {
-      ctx.ui.setStatus("auto-skills", `ON ○${total}`);
+      statusStr = `ON ○${total}`;
     } else {
       // Show loaded count + remaining: "ON ✓3 ○2"
       const remaining = total - loaded.length;
       const parts: string[] = [];
       if (loaded.length > 0) parts.push(`✓${loaded.length}`);
       if (remaining > 0) parts.push(`○${remaining}`);
-      ctx.ui.setStatus("auto-skills", `ON ${parts.join(" ")}`);
+      statusStr = `ON ${parts.join(" ")}`;
     }
+    ctx.ui.setStatus("auto-skills", statusStr);
+    pi.events.emit(EVT_SKILLS_CHANGED, statusStr);
 
     return allActive;
   }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // Resource Discovery — contribute skill paths dynamically
+  // ═══════════════════════════════════════════════════════════════════════
+
+  pi.on("resources_discover", async (_event, ctx) => {
+    const skillPaths: string[] = [];
+
+    // Detect project stack and contribute additional skill directories
+    const pkg = getPackageJson(ctx.cwd);
+    const allDeps: Record<string, string> = {
+      ...(pkg?.dependencies ?? {}),
+      ...(pkg?.devDependencies ?? {}),
+    };
+
+    // If the project has Tailwind, ensure the svelte-code-writer skill
+    // (which includes Tailwind awareness) is discoverable even if the
+    // symlink isn't set up in the global skills dir.
+    if ("tailwindcss" in allDeps || "@tailwindcss/vite" in allDeps) {
+      const home = process.env.HOME ?? "~";
+      const tailwindSkillDir = join(home, ".agents/skills/svelte-code-writer");
+      if (existsSync(join(tailwindSkillDir, "SKILL.md"))) {
+        skillPaths.push(tailwindSkillDir);
+      }
+    }
+
+    // If the project uses better-auth, contribute the security-review skill
+    if ("better-auth" in allDeps || "lucia-auth" in allDeps) {
+      const home = process.env.HOME ?? "~";
+      const securitySkillDir = join(home, ".agents/skills/security-review");
+      if (existsSync(join(securitySkillDir, "SKILL.md"))) {
+        skillPaths.push(securitySkillDir);
+      }
+    }
+
+    if (skillPaths.length > 0) {
+      return { skillPaths };
+    }
+  });
 
   // ═══════════════════════════════════════════════════════════════════════
   // Command: /skill-autoloader — Master control

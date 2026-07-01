@@ -177,6 +177,10 @@ export function getProjectContextTool() {
     label: "Get Project Context",
     description:
       "Read the project's AGENTS.md, CONTEXT.md, TODO.md, and README.md files, plus a stack summary. Use this at the start of any task to understand the project's conventions, architecture, and current status.",
+    promptSnippet: "Load project context files (AGENTS.md, CONTEXT.md, TODO.md, README.md)",
+    promptGuidelines: [
+      "Use get_project_context at the start of any task to understand the project's conventions, architecture, and current status.",
+    ],
     parameters: Type.Object({}),
     async execute(_toolCallId: string, _params: any, _signal: AbortSignal | undefined, _onUpdate: any, ctx: ExtensionContext): Promise<ToolResult> {
       const info = getProjectInfo(ctx.cwd);
@@ -216,6 +220,10 @@ export function scaffoldSvelteComponentTool() {
     label: "Scaffold Svelte Component",
     description:
       "Create a new Svelte 5 component with proper TypeScript, Tailwind, and Svelte runes. Creates the file at the specified path.",
+    promptSnippet: "Create a new Svelte 5 component with TypeScript + Tailwind runes",
+    promptGuidelines: [
+      "Use scaffold_svelte_component when the user asks to create a new Svelte component, page, or layout.",
+    ],
     parameters: Type.Object({
       name: Type.String({ description: "Component name in PascalCase (e.g., 'UserCard', 'NavBar')" }),
       path: Type.String({
@@ -343,6 +351,10 @@ export function checkTailwindClassesTool() {
     label: "Check Tailwind Classes",
     description:
       "Check if Tailwind CSS classes are valid in the current project. Provide a list of classes to validate, or pass a file path to check all classes in a .svelte file.",
+    promptSnippet: "Validate Tailwind classes against v3 config or v4 @theme",
+    promptGuidelines: [
+      "Use check_tailwind_classes after writing or editing Svelte components that use Tailwind CSS to catch invalid design-token classes.",
+    ],
     parameters: Type.Object({
       classes: Type.Optional(
         Type.Array(Type.String(), {
@@ -581,6 +593,10 @@ export function explainTypeErrorsTool() {
     description:
       "Parse TypeScript compiler errors and explain them in plain, actionable language. " +
       "Pass the raw output from `tsc --noEmit` or `svelte-check` to get human-readable explanations for each error.",
+    promptSnippet: "Parse TypeScript errors into plain English explanations",
+    promptGuidelines: [
+      "Use explain_type_errors when TypeScript or svelte-check errors are hard to understand — pass the raw error output to get actionable explanations.",
+    ],
     parameters: Type.Object({
       errors: Type.String({
         description: "Raw TypeScript error output (from tsc, svelte-check, or /check)",
@@ -680,6 +696,10 @@ export function organizeImportsTool() {
     description:
       "Scan TypeScript/Svelte files for import issues: unused imports, missing imports, duplicate imports, and import ordering. " +
       "Can optionally fix unused imports automatically.",
+    promptSnippet: "Find and optionally fix unused/duplicate imports in TS/Svelte files",
+    promptGuidelines: [
+      "Use organize_imports after editing TypeScript or Svelte files to detect and optionally auto-fix unused or duplicate imports.",
+    ],
     parameters: Type.Object({
       files: Type.Optional(
         Type.Array(Type.String(), {

@@ -18,9 +18,21 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { registerAllTools, runChecks } from "./tools";
 import {
   getProjectInfo,
+  getProjectInfoAsync,
   formatStackSummary,
   type ProjectInfo,
 } from "./project";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Inter-Extension Event Bus Keys
+// ═══════════════════════════════════════════════════════════════════════════
+
+/** Emitted by harness when quality check results change.
+ *  Skill-autoloader (or other extensions) can listen to update their UI. */
+const EVT_CHECK_RESULT = "webdev-harness:check-result";
+/** Emitted by skill-autoloader when it loads/suppresses skills.
+ *  Harness listens to update footer status. */
+const EVT_SKILLS_CHANGED = "skill-autoloader:skills-changed";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Footer State
@@ -33,6 +45,7 @@ interface FooterState {
   thinkingLevel: string;
   modelId: string;
   modelProvider: string;
+  skillsStatus: string; // compact status from skill-autoloader via pi.events
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -140,7 +153,12 @@ function buildFooterLine(
     }
   }
 
-  // ── Extension statuses (skill-autoloader, etc.) ─────────────────────
+  // ── Skills status (from skill-autoloader via pi.events) ───────────
+  if (state.skillsStatus) {
+    segments.push(theme.fg("dim", state.skillsStatus));
+  }
+
+  // ── Extension statuses (other extensions) ────────────────────────
   // Filter out our own status keys and verbose ones (keep only compact)
   const skipKeys = new Set(["check", "check-result", "project"]);
   for (const [key, value] of extStatuses) {
@@ -241,6 +259,7 @@ export default function (pi: ExtensionAPI) {
     thinkingLevel: "off",
     modelId: "",
     modelProvider: "",
+    skillsStatus: "",
   };
 
   const filesChangedThisTurn = new Set<string>();
@@ -251,18 +270,38 @@ export default function (pi: ExtensionAPI) {
   // ── Register Tools ─────────────────────────────────────────────────────
   registerAllTools(pi);
 
+  // ── Listen for skill-autoloader status updates via event bus ──────
+  pi.events.on(EVT_SKILLS_CHANGED, (data: unknown) => {
+    state.skillsStatus = typeof data === "string" ? data : "";
+    refreshFooter();
+  });
+
+  // ── Preserve quality gate state across compaction ───────────────
+  pi.on("session_before_compact", async () => {
+    if (state.lastCheckResult) {
+      pi.appendEntry("webdev-harness-check-state", {
+        lastCheckResult: state.lastCheckResult,
+      });
+    }
+  });
+
 
   // ═══════════════════════════════════════════════════════════════════════
   // Session Events
   // ═══════════════════════════════════════════════════════════════════════
 
   pi.on("session_start", async (_event, ctx) => {
-    state.projectInfo = getProjectInfo(ctx.cwd, { force: true });
+    state.projectInfo = await getProjectInfoAsync(ctx.cwd, { force: true });
 
     // Restore quality gate preference from session
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type === "custom" && entry.customType === "webdev-harness-state") {
         state.qualityGateEnabled = (entry.data as any)?.qualityGateEnabled ?? true;
+      }
+      // Restore last check result after compaction
+      if (entry.type === "custom" && entry.customType === "webdev-harness-check-state") {
+        const saved = (entry.data as any)?.lastCheckResult;
+        if (saved) state.lastCheckResult = saved;
       }
     }
 
@@ -363,8 +402,8 @@ export default function (pi: ExtensionAPI) {
     }
     refreshFooter();
 
-    // Refresh project info
-    state.projectInfo = getProjectInfo(ctx.cwd);
+    // Refresh project info (async — non-blocking)
+    state.projectInfo = await getProjectInfoAsync(ctx.cwd);
 
     // Inject project context into system prompt
     if (state.projectInfo) {
@@ -586,7 +625,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("workflow", {
     description: "Show project overview: stack, git status, context files, commands",
     handler: async (_args, ctx) => {
-      const info = state.projectInfo ?? getProjectInfo(ctx.cwd);
+      const info = state.projectInfo ?? await getProjectInfoAsync(ctx.cwd);
       if (!info) {
         ctx.ui.notify("No project detected (no package.json found)", "warning");
         return;
@@ -652,8 +691,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("check", {
     description: "Run quality checks: typecheck, lint, format, and optionally tests",
+    getArgumentCompletions: (prefix: string) => {
+      const opts = ["test", "--test"];
+      const items = opts.map((v) => ({ value: v, label: v }));
+      const filtered = items.filter((i) => i.value.startsWith(prefix));
+      return filtered.length > 0 ? filtered : null;
+    },
     handler: async (args, ctx) => {
-      const info = state.projectInfo ?? getProjectInfo(ctx.cwd);
+      const info = state.projectInfo ?? await getProjectInfoAsync(ctx.cwd);
       if (!info) {
         ctx.ui.notify("No project found", "warning");
         return;
@@ -677,6 +722,13 @@ export default function (pi: ExtensionAPI) {
         failed: failedCount,
       };
 
+      // Emit via event bus for other extensions (skill-autoloader, etc.)
+      pi.events.emit(EVT_CHECK_RESULT, {
+        allPassed,
+        total: checks.length,
+        failed: failedCount,
+      });
+
       // Update status line (triggers footer re-render)
       if (allPassed) {
         ctx.ui.setStatus("check-result", `${ICONS.checkPass} ${checks.length}/${checks.length}`);
@@ -698,6 +750,26 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("scaffold", {
     description: "Create a new Svelte 5 component. Usage: /scaffold <Name> [path]",
+    getArgumentCompletions: (prefix: string) => {
+      const info = state.projectInfo;
+      if (!info) return null;
+      try {
+        const { existsSync, readdirSync } = require("node:fs");
+        const { join } = require("node:path");
+        const defaultPath = info.stack.framework === "sveltekit" ? "src/lib/components" : "src/components";
+        const dir = join(info.root, defaultPath);
+        if (!existsSync(dir)) return null;
+        const files = readdirSync(dir).filter((f: string) => f.endsWith(".svelte"));
+        const items = files.map((f: string) => ({
+          value: f.replace(".svelte", ""),
+          label: f.replace(".svelte", ""),
+        }));
+        const filtered = items.filter((i: any) => i.value.toLowerCase().startsWith(prefix.toLowerCase()));
+        return filtered.length > 0 ? filtered : null;
+      } catch {
+        return null;
+      }
+    },
     handler: async (args, ctx) => {
       const parts = args.trim().split(/\s+/);
       const name = parts[0];
@@ -719,7 +791,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      const info = state.projectInfo ?? getProjectInfo(ctx.cwd);
+      const info = state.projectInfo ?? await getProjectInfoAsync(ctx.cwd);
       const root = info?.root ?? ctx.cwd;
       const defaultPath =
         info?.stack.framework === "sveltekit"
@@ -774,7 +846,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("done", {
     description: "Post-task quality gate: run checks, suggest commit",
     handler: async (_args, ctx) => {
-      const info = state.projectInfo ?? getProjectInfo(ctx.cwd);
+      const info = state.projectInfo ?? await getProjectInfoAsync(ctx.cwd);
       if (!info) {
         ctx.ui.notify("No project found", "warning");
         return;
@@ -828,7 +900,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Smart commit: stage changes, generate conventional commit message, and commit",
     handler: async (args, ctx) => {
-      const info = state.projectInfo ?? getProjectInfo(ctx.cwd);
+      const info = state.projectInfo ?? await getProjectInfoAsync(ctx.cwd);
       if (!info) {
         ctx.ui.notify("No project found", "warning");
         return;
@@ -918,7 +990,7 @@ export default function (pi: ExtensionAPI) {
         });
         if (commit.code === 0) {
           ctx.ui.notify(`${ICONS.checkPass} Committed!\n${(commit.stdout || "").trim()}`, "info");
-          state.projectInfo = getProjectInfo(info.root, { force: true });
+          state.projectInfo = await getProjectInfoAsync(info.root, { force: true });
           refreshFooter();
         } else {
           ctx.ui.notify(`Commit failed: ${(commit.stderr || commit.stdout || "").trim()}`, "error");
@@ -934,7 +1006,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("review", {
     description: "Code review: run checks, show diff, generate PR-style summary",
     handler: async (args, ctx) => {
-      const info = state.projectInfo ?? getProjectInfo(ctx.cwd);
+      const info = state.projectInfo ?? await getProjectInfoAsync(ctx.cwd);
       if (!info) {
         ctx.ui.notify("No project found", "warning");
         return;
@@ -951,6 +1023,7 @@ export default function (pi: ExtensionAPI) {
         const allPassed = checks.every(c => c.passed);
         const failed = checks.filter(c => !c.passed).length;
         state.lastCheckResult = { allPassed, total: checks.length, failed };
+        pi.events.emit(EVT_CHECK_RESULT, { allPassed, total: checks.length, failed });
         ctx.ui.setStatus("check-result", allPassed ? `${ICONS.checkPass} ${checks.length}/${checks.length}` : `${ICONS.checkFail} ${failed}/${checks.length}`);
         refreshFooter();
 

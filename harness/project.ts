@@ -3,7 +3,10 @@
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { execSync } from "node:child_process";
+import { exec as _exec, execSync } from "node:child_process";
+import { promisify } from "node:util";
+
+const execAsync = promisify(_exec);
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -92,6 +95,9 @@ export function clearProjectInfoCache(): void {
   infoCache = null;
 }
 
+/** Sync version — uses cached git info or falls back to blocking exec.
+ *  Use this from event handlers where sync is acceptable (tool_call, input).
+ *  For before_agent_start and commands, prefer getProjectInfoAsync. */
 export function getProjectInfo(
   cwd: string,
   opts?: { force?: boolean },
@@ -106,13 +112,37 @@ export function getProjectInfo(
   ) {
     return infoCache.info;
   }
-  const info = buildProjectInfo(root);
+  const info = buildProjectInfo(root, null);
   if (info) infoCache = { info, ts: now };
   else infoCache = null;
   return info;
 }
 
-function buildProjectInfo(root: string): ProjectInfo | null {
+/** Async version — uses non-blocking execAsync for git operations.
+ *  Use this from before_agent_start, commands, and turn_end to avoid
+ *  blocking the event loop. */
+export async function getProjectInfoAsync(
+  cwd: string,
+  opts?: { force?: boolean },
+): Promise<ProjectInfo | null> {
+  const root = findProjectRoot(cwd);
+  const now = Date.now();
+  if (
+    !opts?.force &&
+    infoCache &&
+    infoCache.info.root === root &&
+    now - infoCache.ts < INFO_TTL_MS
+  ) {
+    return infoCache.info;
+  }
+  const gitInfo = await getGitInfoAsync(root);
+  const info = buildProjectInfo(root, gitInfo);
+  if (info) infoCache = { info, ts: now };
+  else infoCache = null;
+  return info;
+}
+
+function buildProjectInfo(root: string, gitInfo: GitInfo | null): ProjectInfo | null {
   let pkg = readJson(join(root, "package.json"));
 
   // Monorepo fallback: no root package.json, scan subdirectories
@@ -207,8 +237,8 @@ function buildProjectInfo(root: string): ProjectInfo | null {
     readmeMd: readFileIfExists(join(root, "README.md")),
   };
 
-  // Git info
-  const git = getGitInfo(root);
+  // Git info — use provided async result, or fall back to sync for getProjectInfo()
+  const git = gitInfo ?? getGitInfoSync(root);
 
   return {
     root,
@@ -410,38 +440,49 @@ function detectPackageManager(root: string): PackageManager {
   return "pnpm"; // default to pnpm since that's your preference
 }
 
-function getGitInfo(root: string): GitInfo {
+/** Parse git status --porcelain output into GitInfo counts. */
+function parseGitStatus(branch: string, status: string): GitInfo {
+  let stagedCount = 0;
+  let unstagedCount = 0;
+  let untrackedCount = 0;
+
+  for (const line of status.split("\n").filter(Boolean)) {
+    const idx = line.substring(0, 2);
+
+    if (idx[0] !== " " && idx[0] !== "?") stagedCount++;
+    if (idx[1] !== " " && idx[1] !== "?") unstagedCount++;
+    if (idx.startsWith("??")) untrackedCount++;
+  }
+
+  return {
+    branch: branch || "unknown",
+    hasChanges: status.trim().length > 0,
+    stagedCount,
+    unstagedCount,
+    untrackedCount,
+  };
+}
+
+/** Sync git info — used as fallback by getProjectInfo().
+ *  Blocking execSync with 3s timeout per call. */
+function getGitInfoSync(root: string): GitInfo {
   try {
     const branch = execSync("git branch --show-current", { cwd: root, encoding: "utf-8", timeout: 3000 }).trim();
     const status = execSync("git status --porcelain", { cwd: root, encoding: "utf-8", timeout: 3000 });
-
-    let stagedCount = 0;
-    let unstagedCount = 0;
-    let untrackedCount = 0;
-
-    for (const line of status.split("\n").filter(Boolean)) {
-      const idx = line.substring(0, 2);
-
-      if (idx[0] !== " " && idx[0] !== "?") stagedCount++;
-      if (idx[1] !== " " && idx[1] !== "?") unstagedCount++;
-      if (idx.startsWith("??")) untrackedCount++;
-    }
-
-    return {
-      branch: branch || "unknown",
-      hasChanges: status.trim().length > 0,
-      stagedCount,
-      unstagedCount,
-      untrackedCount,
-    };
+    return parseGitStatus(branch, status);
   } catch {
-    return {
-      branch: "unknown",
-      hasChanges: false,
-      stagedCount: 0,
-      unstagedCount: 0,
-      untrackedCount: 0,
-    };
+    return { branch: "unknown", hasChanges: false, stagedCount: 0, unstagedCount: 0, untrackedCount: 0 };
+  }
+}
+
+/** Async git info — non-blocking, used by getProjectInfoAsync(). */
+async function getGitInfoAsync(root: string): Promise<GitInfo> {
+  try {
+    const { stdout: branchOut } = await execAsync("git branch --show-current", { cwd: root, encoding: "utf-8", timeout: 3000 });
+    const { stdout: statusOut } = await execAsync("git status --porcelain", { cwd: root, encoding: "utf-8", timeout: 3000 });
+    return parseGitStatus(branchOut.trim(), statusOut);
+  } catch {
+    return { branch: "unknown", hasChanges: false, stagedCount: 0, unstagedCount: 0, untrackedCount: 0 };
   }
 }
 
