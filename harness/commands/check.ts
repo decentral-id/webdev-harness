@@ -38,6 +38,19 @@ export function registerCheck({ pi, state, refreshFooter }: CommandDeps): void {
         failed: failedCount,
       };
 
+      // Persist the full output as a session entry so the model can re-read it
+      // on demand — survives context pruning regardless of the prune strategy.
+      pi.appendEntry("webdev-harness:check-output", {
+        allPassed,
+        ranAt: new Date().toISOString(),
+        checks: checks.map((c) => ({
+          check: c.check,
+          passed: c.passed,
+          durationMs: c.duration,
+          output: c.output,
+        })),
+      });
+
       // Emit via event bus for other extensions (skill-autoloader, etc.)
       pi.events.emit(EVT_CHECK_RESULT, {
         allPassed,

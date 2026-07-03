@@ -60,6 +60,19 @@ interface AutoloaderState {
 // Skill Trigger Database
 // ═══════════════════════════════════════════════════════════════════════════
 
+/** Non-Node source extensions → display language. detectPrimaryLanguage in
+ *  project.ts already surfaces these in the footer; here they steer to AGENTS.md
+ *  since there's no bundled skill to load for them. */
+const NON_NODE_LANGS: Record<string, string> = {
+  rs: "Rust",
+  go: "Go",
+  py: "Python", pyi: "Python",
+  zig: "Zig",
+  lua: "Lua",
+  c: "C", h: "C",
+  cpp: "C++", hpp: "C++", cc: "C++", cxx: "C++",
+};
+
 const SKILL_TRIGGERS: SkillTrigger[] = [
   // ── Svelte (highest priority — your primary framework) ──────────────
   {
@@ -730,6 +743,30 @@ export default function (pi: ExtensionAPI) {
 
     const targetFile: string | undefined = (event.input as any)?.path;
     if (!targetFile) return;
+
+    // Non-Node languages have no bundled skill here. Steer to the project's
+    // AGENTS.md once per language per session so the footer's "Rust"/"Go" badge
+    // isn't a dead end. ponytail: only when AGENTS.md exists — no point pointing
+    // at a missing file.
+    const ext = targetFile.split(".").pop()?.toLowerCase() ?? "";
+    const lang = NON_NODE_LANGS[ext];
+    if (lang) {
+      const key = `agents:${lang}`;
+      if (!steerDebounce.has(key)) {
+        const agentsMd = join(findProjectRoot(ctx.cwd), "AGENTS.md");
+        if (existsSync(agentsMd)) {
+          steerDebounce.add(key);
+          pi.sendMessage(
+            {
+              customType: "skill-autoloader",
+              content: `[Auto-Loader] Working in ${lang} — no bundled skill for it. Read \`${agentsMd}\` for this project's ${lang} conventions.`,
+              display: false,
+            },
+            { deliverAs: "steer" },
+          );
+        }
+      }
+    }
 
     // Detect skills for this file
     const fileSkills = detectSkillsForFile(targetFile, suppressed);

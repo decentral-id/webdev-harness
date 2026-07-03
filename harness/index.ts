@@ -80,9 +80,18 @@ function buildFooterLine(
     if (badges) segments.push(theme.fg("dim", badges));
   }
 
-  // ── Git branch ──────────────────────────────────────────────────────
+  // ── Git branch (+ staged/unstaged/untracked counts when dirty) ───────
   if (info?.git.branch && info.git.branch !== "unknown") {
-    const dirty = info.git.hasChanges ? ` ${theme.fg("warning", ICONS.gitDirty)}` : "";
+    let dirty = "";
+    if (info.git.hasChanges) {
+      const g = info.git;
+      const counts = [
+        g.stagedCount ? `${g.stagedCount}S` : "",
+        g.unstagedCount ? `${g.unstagedCount}U` : "",
+        g.untrackedCount ? `${g.untrackedCount}??` : "",
+      ].filter(Boolean).join("/");
+      dirty = ` ${theme.fg("warning", ICONS.gitDirty)}${counts ? ` ${counts}` : ""}`;
+    }
     segments.push(theme.fg("dim", `${ICONS.git} ${info.git.branch}${dirty}`));
   }
 
@@ -225,6 +234,12 @@ export default function (pi: ExtensionAPI) {
         lastCheckResult: state.lastCheckResult,
       });
     }
+    // Persist accumulated token totals — they live in-memory only and would
+    // otherwise reset to 0 after compaction, showing a misleading ↑0 ↓0.
+    pi.appendEntry("webdev-harness-tokens", {
+      totalInputTokens: state.totalInputTokens,
+      totalOutputTokens: state.totalOutputTokens,
+    });
     // Custom compaction instructions: preserve project context
     const info = state.projectInfo;
     if (info) {
@@ -258,6 +273,13 @@ export default function (pi: ExtensionAPI) {
       if (entry.type === "custom" && entry.customType === "webdev-harness-check-state") {
         const saved = (entry.data as any)?.lastCheckResult;
         if (saved) state.lastCheckResult = saved;
+      }
+      // Restore token totals so the footer keeps counting past a compaction.
+      // Last entry wins (accumulation is monotonic within a session).
+      if (entry.type === "custom" && entry.customType === "webdev-harness-tokens") {
+        const t = entry.data as any;
+        if (typeof t?.totalInputTokens === "number") state.totalInputTokens = t.totalInputTokens;
+        if (typeof t?.totalOutputTokens === "number") state.totalOutputTokens = t.totalOutputTokens;
       }
     }
 
