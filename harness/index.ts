@@ -363,11 +363,34 @@ export default function (pi: ExtensionAPI) {
   // The `context` event fires before each LLM call with a deep copy
   // of messages. We trim tool results that are too old and too large,
   // keeping the last 500 chars so the model remembers they happened.
+  //
+  // Exception: typecheck / lint / format / test / git-diff output is kept in
+  // full so the user can still ask "what did it say?" many turns later — that
+  // silent data loss was the worst failure mode of the old blanket prune.
   // @ts-expect-error — context is a valid event but TS types may lag
   pi.on("context", async (event, _ctx) => {
     const TURN_CUTOFF = 3; // prune results older than N turns
     const MAX_TOOL_CHARS = 2000; // keep at most this many chars per tool result
     const turnCount = event.messages.length;
+
+    // A tool_result is worth keeping in full when the tool_use that produced
+    // it ran a check/diff command. Collect those ids in a first pass.
+    const KEEP_CMD = /\b(tsc|svelte-check|eslint|biome|prettier|vitest|jest)\b|\brun\s+(check|typecheck|lint|format|test)\b|\bgit\s+diff\b/;
+    // Fallback for when the originating tool_use isn't in view (already pruned,
+    // or a command shape we didn't match): recognise check/diff output itself.
+    // ponytail: content signatures, misses exotic reporters — widen if needed.
+    const KEEP_TEXT = /error TS\d+|diff --git|svelte-check|\d+ problems?\b/;
+
+    const keepIds = new Set<string>();
+    for (const msg of event.messages) {
+      const content = (msg as any).content as Array<Record<string, any>>;
+      if (!Array.isArray(content)) continue;
+      for (const block of content) {
+        if (block.type !== "tool_use") continue;
+        const cmd = String(block.input?.command ?? "");
+        if (block.id && KEEP_CMD.test(cmd)) keepIds.add(block.id);
+      }
+    }
 
     const pruned = event.messages.map((msg, i) => {
       const turnsBehind = turnCount - i;
@@ -386,6 +409,9 @@ export default function (pi: ExtensionAPI) {
         const textParts = inner.filter((p: any) => p.type === "text").map((p: any) => p.text as string);
         const joined = textParts.join("\n");
         if (joined.length <= MAX_TOOL_CHARS) return block; // small — keep
+
+        // Keep check/diff output in full regardless of age or size.
+        if (keepIds.has(block.tool_use_id) || KEEP_TEXT.test(joined)) return block;
 
         // Truncate: keep first 200 + last 300 chars + marker
         const head = joined.slice(0, 200);

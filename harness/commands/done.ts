@@ -1,10 +1,11 @@
 import { getProjectInfoAsync } from "../project";
 import { ICONS, type CommandDeps } from "../state";
 
-/** /done — post-task quality gate: show git status, suggest checks + commit. */
+/** /done — task status only: show git status, point at /check and /commit.
+ *  Does NOT run checks itself (use /check for that). */
 export function registerDone({ pi, state }: CommandDeps): void {
   pi.registerCommand("done", {
-    description: "Post-task quality gate: run checks, suggest commit",
+    description: "Show task status: git diff + next steps (does NOT run checks — use /check)",
     handler: async (_args, ctx) => {
       const info = state.projectInfo ?? await getProjectInfoAsync(ctx.cwd);
       if (!info) {

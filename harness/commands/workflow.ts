@@ -42,10 +42,19 @@ export function registerWorkflow({ pi, state }: CommandDeps): void {
         `  ◆ \`/scaffold <Name>\` — Create a new Svelte 5 component`,
         `  ${ICONS.git} \`/commit\` — Smart commit: stage + generate message + commit`,
         `  ${ICONS.git} \`/review\` — Code review: checks + diff + PR summary`,
-        `  ${ICONS.git} \`/done\` — Post-task quality gate + commit suggestion`,
+        `  ${ICONS.git} \`/done\` — Show task status (does NOT run checks)`,
         `  ${ICONS.gateOn} \`/workflow off\` — Disable quality gate`,
         `  ${ICONS.gateOff} \`/workflow on\` — Re-enable quality gate`,
         "",
+        ...(() => {
+          const keys = Object.keys(info.scripts);
+          if (keys.length === 0) return [];
+          return [
+            `### Scripts (\`${info.packageManager} run <name>\`)`,
+            ...keys.map((k) => `  \`${k}\` — ${info.scripts[k]}`),
+            "",
+          ];
+        })(),
         "### Available Tools (LLM can call)",
         "  `get_project_context` — Load project stack summary",
         "  `scaffold_svelte_component` — Create new Svelte component",

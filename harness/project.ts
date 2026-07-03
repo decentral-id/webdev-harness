@@ -25,6 +25,7 @@ export interface ProjectInfo {
   typecheckCommand: string;
   contextFiles: ContextFiles;
   hasJuno: boolean;
+  scripts: Record<string, string>;
 }
 
 export interface StackInfo {
@@ -201,9 +202,10 @@ function buildProjectInfo(root: string, gitInfo: GitInfo | null): ProjectInfo | 
   const hasTailwind =
     "tailwindcss" in allDeps ||
     checkDirs.some((d) => existsSync(join(d, "tailwind.config.ts")) || existsSync(join(d, "tailwind.config.js")));
+  // ponytail: key check + vp binary only — the old JSON.stringify(...).includes("vite+")
+  // scan false-matched @vite-plus/plugin-* packages that aren't VitePlus itself.
   const hasVitePlus =
     "vite-plus" in allDeps ||
-    JSON.stringify(allDeps).includes("vite+") ||
     checkDirs.some((d) => existsSync(join(d, "node_modules", ".bin", "vp")));
   const hasShadcn = checkDirs.some((d) => existsSync(join(d, "components.json")));
   const hasBitsUI = "bits-ui" in allDeps;
@@ -217,17 +219,23 @@ function buildProjectInfo(root: string, gitInfo: GitInfo | null): ProjectInfo | 
   // Package manager
   const pm = detectPackageManager(root);
 
+  // package.json scripts (empty in a script-less monorepo root)
+  const scripts: Record<string, string> = pkg?.scripts ?? {};
+
   // Commands
   const devCommand = `${pm} run dev`; // rely on package.json scripts
   const buildCommand = `${pm} run build`;
   const testCommand = `${pm} run test`;
   const lintCommand = `${pm} run lint`;
   const formatCommand = `${pm} run format`;
-  const typecheckCommand = hasSvelteKit
-    ? `${pm} run check`
-    : hasSvelte
-      ? `npx svelte-check --tsconfig ./tsconfig.json`
-      : `npx tsc --noEmit`;
+  // Prefer an explicit script when the project defines one; fall back to the
+  // framework-appropriate binary otherwise.
+  const typecheckCommand =
+    "typecheck" in scripts ? `${pm} run typecheck`
+      : "check" in scripts ? `${pm} run check`
+        : hasSvelteKit ? `${pm} run check`
+          : hasSvelte ? `npx svelte-check --tsconfig ./tsconfig.json`
+            : `npx tsc --noEmit`;
 
   // Context files
   const contextFiles: ContextFiles = {
@@ -267,6 +275,7 @@ function buildProjectInfo(root: string, gitInfo: GitInfo | null): ProjectInfo | 
     typecheckCommand,
     contextFiles,
     hasJuno,
+    scripts,
   };
 }
 
