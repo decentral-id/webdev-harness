@@ -3,6 +3,7 @@
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
+import { homedir } from "node:os";
 import { exec as _exec, execSync } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -61,14 +62,16 @@ type PackageManager = "pnpm" | "npm" | "yarn" | "bun";
 
 // ── Detection ──────────────────────────────────────────────────────────────
 
-export function findProjectRoot(cwd: string): string {
+export function findProjectRoot(cwd: string): string | null {
+  const home = homedir();
   let dir = cwd;
   while (true) {
+    // $HOME and filesystem root are never a project — walking into them is what
+    // made a bare dir show the aggregated stack of every repo under home.
+    if (dir === home || dirname(dir) === dir) return null;
     if (existsSync(join(dir, "package.json"))) return dir;
     if (existsSync(join(dir, ".git"))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) return cwd;
-    dir = parent;
+    dir = dirname(dir);
   }
 }
 
@@ -104,6 +107,7 @@ export function getProjectInfo(
   opts?: { force?: boolean },
 ): ProjectInfo | null {
   const root = findProjectRoot(cwd);
+  if (!root) { infoCache = null; return null; }
   const now = Date.now();
   if (
     !opts?.force &&
@@ -127,6 +131,7 @@ export async function getProjectInfoAsync(
   opts?: { force?: boolean },
 ): Promise<ProjectInfo | null> {
   const root = findProjectRoot(cwd);
+  if (!root) { infoCache = null; return null; }
   const now = Date.now();
   if (
     !opts?.force &&
@@ -157,6 +162,14 @@ function buildProjectInfo(root: string, gitInfo: GitInfo | null): ProjectInfo | 
     deps = pkg.dependencies ?? {};
     devDeps = pkg.devDependencies ?? {};
   } else {
+    // No root package.json. Only a genuine monorepo aggregates subproject deps —
+    // otherwise a plain dir (or a .git-only parent) merges every repo beneath it
+    // into one franken-stack. Require an explicit workspace marker.
+    const isMonorepo =
+      existsSync(join(root, "pnpm-workspace.yaml")) ||
+      existsSync(join(root, "lerna.json")) ||
+      existsSync(join(root, "turbo.json"));
+    if (!isMonorepo) return null;
     // Scan subdirectories for package.json files (depth 2)
     subProjects = findSubProjects(root);
     if (subProjects.length > 0) {
