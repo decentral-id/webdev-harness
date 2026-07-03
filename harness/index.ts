@@ -17,7 +17,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { registerAllTools, runChecks } from "./tools";
 import {
-  getProjectInfo,
   getProjectInfoAsync,
   formatStackSummary,
   type ProjectInfo,
@@ -45,7 +44,10 @@ interface FooterState {
   thinkingLevel: string;
   modelId: string;
   modelProvider: string;
-  skillsStatus: string; // compact status from skill-autoloader via pi.events
+  skillsStatus: string;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  turnsSinceCheck: number;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -61,7 +63,7 @@ const ICONS = {
   bitsui: "▣",      // filled square = bits-ui
   juno: "◎",        // bullseye = Juno
   cloudflare: "☁",  // cloud = Cloudflare Workers
-  vercel: "▲",      // triangle = Vercel
+  vercel: "▸",      // right-pointing triangle = Vercel
   netlify: "◆",     // diamond = Netlify
   git: "⎇",         // branch = git
   gitDirty: "✦",    // sparkle = dirty
@@ -190,19 +192,10 @@ function buildModelLine(ctx: any, theme: { fg: (color: string, text: string) => 
     return map[level] ?? level;
   };
 
-  // ── Token usage ─────────────────────────────────────────────────────
-  try {
-    let input = 0, output = 0;
-    for (const e of ctx.sessionManager?.getBranch?.() ?? []) {
-      if (e.type === "message" && e.message?.role === "assistant") {
-        input += e.message.usage?.input ?? 0;
-        output += e.message.usage?.output ?? 0;
-      }
-    }
-    if (input > 0 || output > 0) {
-      parts.push(theme.fg("dim", `↑${fmt(input)} ↓${fmt(output)}`));
-    }
-  } catch { /* session may not be ready */ }
+  // ── Token usage (from accumulated totals) ───────────────────────
+  if (state.totalInputTokens > 0 || state.totalOutputTokens > 0) {
+    parts.push(theme.fg("dim", `↑${fmt(state.totalInputTokens)} ↓${fmt(state.totalOutputTokens)}`));
+  }
 
   // ── Model name ─────────────────────────────────────────────────────
   const modelId = state.modelId;
@@ -260,10 +253,12 @@ export default function (pi: ExtensionAPI) {
     modelId: "",
     modelProvider: "",
     skillsStatus: "",
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    turnsSinceCheck: 0,
   };
 
   const filesChangedThisTurn = new Set<string>();
-  let lastPrompt = "";
   let tuiRef: any = null; // captured from footer factory for manual re-render
   let footerCtx: any = null; // refreshed ctx for model/token info in footer
 
@@ -277,11 +272,26 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── Preserve quality gate state across compaction ───────────────
-  pi.on("session_before_compact", async () => {
+  // @ts-expect-error — session_before_compact is a valid event but TS types may lag
+  pi.on("session_before_compact", async (_event, _ctx) => {
     if (state.lastCheckResult) {
       pi.appendEntry("webdev-harness-check-state", {
         lastCheckResult: state.lastCheckResult,
       });
+    }
+    // Custom compaction instructions: preserve project context
+    const info = state.projectInfo;
+    if (info) {
+      const summary = [
+        `Project: ${info.name} v${info.version} (${info.root})`,
+        `Stack: ${info.stack.framework ?? info.stack.language}, Tailwind: ${info.stack.hasTailwind}, Deployment: ${info.stack.deployment ?? "none"}`,
+        `Git: ${info.git.branch}${info.git.hasChanges ? " (dirty)" : ""}`,
+        `PackageManager: ${info.packageManager}`,
+        state.lastCheckResult
+          ? `Last check: ${state.lastCheckResult.allPassed ? "passed" : `${state.lastCheckResult.failed}/${state.lastCheckResult.total} failed`}`
+          : "",
+      ].filter(Boolean).join("\n");
+      return { compaction: { summary: `[Project Context]\n${summary}` } };
     }
   });
 
@@ -353,10 +363,8 @@ export default function (pi: ExtensionAPI) {
       tuiRef = tui; // capture for manual refresh
 
       // React to git branch changes
-      const unsub = footerData.onBranchChange(() => {
-        if (state.projectInfo) {
-          state.projectInfo = getProjectInfo(state.projectInfo.root, { force: true });
-        }
+      const unsub = footerData.onBranchChange(async () => {
+        state.projectInfo = await getProjectInfoAsync(state.projectInfo?.root ?? process.cwd(), { force: true });
         tui.requestRender();
       });
 
@@ -389,8 +397,7 @@ export default function (pi: ExtensionAPI) {
   // Agent Events
   // ═══════════════════════════════════════════════════════════════════════
 
-  pi.on("before_agent_start", async (event, ctx) => {
-    lastPrompt = event.prompt ?? "";
+  pi.on("before_agent_start", async (_event, ctx) => {
     filesChangedThisTurn.clear();
     footerCtx = ctx; // refresh — model is definitely available now
 
@@ -404,19 +411,66 @@ export default function (pi: ExtensionAPI) {
 
     // Refresh project info (async — non-blocking)
     state.projectInfo = await getProjectInfoAsync(ctx.cwd);
+  });
 
-    // Inject project context into system prompt
-    if (state.projectInfo) {
-      const contextBlock = buildContextInjection(state.projectInfo, lastPrompt);
-      if (contextBlock) {
+  // ── Prune stale large tool outputs to save context budget ─────────
+  // The `context` event fires before each LLM call with a deep copy
+  // of messages. We trim tool results that are too old and too large,
+  // keeping the last 500 chars so the model remembers they happened.
+  // @ts-expect-error — context is a valid event but TS types may lag
+  pi.on("context", async (event, _ctx) => {
+    const TURN_CUTOFF = 3; // prune results older than N turns
+    const MAX_TOOL_CHARS = 2000; // keep at most this many chars per tool result
+    const turnCount = event.messages.length;
+
+    const pruned = event.messages.map((msg, i) => {
+      const turnsBehind = turnCount - i;
+      if (turnsBehind <= TURN_CUTOFF) return msg; // recent — keep as-is
+      if (msg.role !== "assistant") return msg; // only prune assistant tool-calling messages
+
+      // Assistant messages can contain tool_use blocks. Prune the text of
+      // large tool result entries in the content array.
+      const content = msg.content as Array<Record<string, any>>;
+      if (!Array.isArray(content)) return msg;
+
+      let changed = false;
+      const newContent = content.map((block: Record<string, any>) => {
+        if (block.type !== "tool_result" || !block.content) return block;
+        const inner = Array.isArray(block.content) ? block.content : [];
+        const textParts = inner.filter((p: any) => p.type === "text").map((p: any) => p.text as string);
+        const joined = textParts.join("\n");
+        if (joined.length <= MAX_TOOL_CHARS) return block; // small — keep
+
+        // Truncate: keep first 200 + last 300 chars + marker
+        const head = joined.slice(0, 200);
+        const tail = joined.slice(-300);
+        const truncated = `${head}\n... [truncated, ${joined.length} chars] ...\n${tail}`;
+        changed = true;
         return {
-          systemPrompt: event.systemPrompt + "\n\n" + contextBlock,
+          ...block,
+          content: [{ type: "text", text: truncated }],
         };
-      }
-    }
+      });
+
+      return changed ? { ...msg, content: newContent } : msg;
+    });
+
+    return { messages: pruned };
+  });
+
+  // ── Accumulate token totals for footer ─────────────────────────────
+  // Instead of scanning the entire branch on every render, track totals
+  // incrementally as assistant messages finalize.
+  pi.on("message_end", async (event, _ctx) => {
+    if (event.message.role !== "assistant") return;
+    const usage = (event.message as any).usage;
+    if (usage?.input) state.totalInputTokens += usage.input;
+    if (usage?.output) state.totalOutputTokens += usage.output;
+    refreshFooter();
   });
 
   pi.on("turn_end", async (_event, ctx) => {
+    state.turnsSinceCheck++;
     if (filesChangedThisTurn.size === 0) return;
 
     const files = [...filesChangedThisTurn];
@@ -435,8 +489,9 @@ export default function (pi: ExtensionAPI) {
       `${ICONS.separator} ${displayFiles.join(", ")}`,
     ]);
 
-    // Quality gate: suggest checks after changes
-    if (state.qualityGateEnabled && state.projectInfo && files.length > 0) {
+    // Quality gate: suggest checks after substantial changes
+    const isSubstantial = files.length >= 3 || files.some((f) => /\/routes\/|\/lib\//.test(f));
+    if (state.qualityGateEnabled && state.projectInfo && files.length > 0 && isSubstantial && state.turnsSinceCheck > 3) {
       const changedList = files
         .slice(0, 5)
         .map((f) => {
@@ -558,7 +613,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("input", async (event, ctx) => {
     if (event.text === "?status" || event.text === "?project") {
-      const info = state.projectInfo ?? getProjectInfo(ctx.cwd);
+      const info = state.projectInfo ?? await getProjectInfoAsync(ctx.cwd);
       if (info) {
         state.projectInfo = info;
         ctx.ui.notify(
@@ -666,11 +721,10 @@ export default function (pi: ExtensionAPI) {
         `  ${ICONS.gateOff} \`/workflow on\` — Re-enable quality gate`,
         "",
         "### Available Tools (LLM can call)",
-        "  `get_project_context` — Load all project context files",
+        "  `get_project_context` — Load project stack summary",
         "  `scaffold_svelte_component` — Create new Svelte component",
-        "  `check_tailwind_classes` — Validate Tailwind classes",
         "  `explain_type_errors` — Parse TS errors into plain English",
-        "  `organize_imports` — Find/fix unused imports",
+        "  `organize_imports` — Find/fix unused imports via project linter",
         "",
         `### Recent Commits (${ICONS.git} ${info.git.branch})`,
         "```",
@@ -1067,49 +1121,7 @@ export default function (pi: ExtensionAPI) {
 // Helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
-function buildContextInjection(info: ProjectInfo, prompt: string): string {
-  const blocks: string[] = [];
 
-  const isProjectRelated =
-    prompt.length < 5 ||
-    /project|code|file|edit|write|create|change|fix|update|add|remove|refactor|build|deploy|test|commit|component|page|route|layout|style|css|tailwind|svelte|typescript|type|check|run|dev|server/i.test(
-      prompt,
-    );
-
-  if (!isProjectRelated) return "";
-
-  // NOTE: AGENTS.md is NOT injected here — Pi already auto-loads it at startup
-  // (global ~/.pi/agent/ + parent dirs + cwd) into the system prompt. Injecting
-  // it again would duplicate the whole file in context every turn.
-
-  // Inject CONTEXT.md for architecture/project-related prompts
-  if (info.contextFiles.contextMd) {
-    const contextPrompt =
-      /architecture|structure|design|pattern|overview|context|convention|rule/i;
-    if (contextPrompt.test(prompt) || prompt.length > 200) {
-      blocks.push(
-        "## Project Architecture (CONTEXT.md)",
-        info.contextFiles.contextMd,
-      );
-    }
-  }
-
-  // Inject TODO.md for planning prompts
-  if (info.contextFiles.todoMd) {
-    const todoPrompt =
-      /todo|plan|next|priority|roadmap|feature|task|what.*(do|should|next)/i;
-    if (todoPrompt.test(prompt)) {
-      blocks.push("## Project TODOs (TODO.md)", info.contextFiles.todoMd);
-    }
-  }
-
-  if (blocks.length === 0) return "";
-
-  return [
-    "[WebDev Workflow] Project context loaded from " + info.root,
-    ...blocks,
-  ].join("\n");
-}
 
 /**
  * Generate a conventional commit message from changed files and diff stats.
