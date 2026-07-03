@@ -7,14 +7,16 @@
  * - Component scaffolding (/scaffold)
  * - Danger guards (block destructive commands)
  * - Post-task quality gate (suggest checks + commit after changes)
- * - Themed footer showing project stack, git branch, checks, dev server
+ * - Themed status line (widget below editor) with project stack, git branch, checks
+ * - Defaults footer left intact — we don't replace it, so other extensions / config
+ *   can set their own footer without us stepping on it.
  * - VitePlus auto-detection (vp vs vite commands)
  *
  * Complements: skill-autoloader, svelte-code-writer, vite, vitest skills
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import { registerAllTools } from "./tools";
 import { getProjectInfoAsync, type ProjectInfo } from "./project";
 import { EVT_SKILLS_CHANGED } from "./events";
@@ -58,142 +60,6 @@ function buildStackBadges(info: ProjectInfo): string {
   return badges.join(" ");
 }
 
-function buildFooterLine(
-  state: FooterState,
-  extStatuses: ReadonlyMap<string, string>,
-  theme: { fg: (color: string, text: string) => string },
-  width: number,
-): string {
-  const info = state.projectInfo;
-  const sep = ` ${ICONS.separator} `;
-
-  const segments: string[] = [];
-
-  // ── Project name ────────────────────────────────────────────────────
-  if (info) {
-    segments.push(theme.fg("accent", info.name));
-  }
-
-  // ── Stack badges ────────────────────────────────────────────────────
-  if (info) {
-    const badges = buildStackBadges(info);
-    if (badges) segments.push(theme.fg("dim", badges));
-  }
-
-  // ── Git branch (+ staged/unstaged/untracked counts when dirty) ───────
-  if (info?.git.branch && info.git.branch !== "unknown") {
-    let dirty = "";
-    if (info.git.hasChanges) {
-      const g = info.git;
-      const counts = [
-        g.stagedCount ? `${g.stagedCount}S` : "",
-        g.unstagedCount ? `${g.unstagedCount}U` : "",
-        g.untrackedCount ? `${g.untrackedCount}??` : "",
-      ].filter(Boolean).join("/");
-      dirty = ` ${theme.fg("warning", ICONS.gitDirty)}${counts ? ` ${counts}` : ""}`;
-    }
-    segments.push(theme.fg("dim", `${ICONS.git} ${info.git.branch}${dirty}`));
-  }
-
-  // ── Quality gate ────────────────────────────────────────────────────
-  if (state.qualityGateEnabled) {
-    segments.push(theme.fg("success", ICONS.gateOn));
-  }
-
-  // ── Last check result ───────────────────────────────────────────────
-  if (state.lastCheckResult) {
-    const r = state.lastCheckResult;
-    if (r.allPassed) {
-      segments.push(theme.fg("success", `${ICONS.checkPass}${r.total}`));
-    } else {
-      segments.push(theme.fg("error", `${ICONS.checkFail}${r.failed}/${r.total}`));
-    }
-  }
-
-  // ── Skills status (from skill-autoloader via pi.events) ───────────
-  if (state.skillsStatus) {
-    segments.push(theme.fg("dim", state.skillsStatus));
-  }
-
-  // ── Extension statuses (other extensions) ────────────────────────
-  // Filter out our own status keys and verbose ones (keep only compact)
-  const skipKeys = new Set(["check", "check-result", "project"]);
-  for (const [key, value] of extStatuses) {
-    if (skipKeys.has(key)) continue;
-    if (!value) continue;
-    // Skip overly verbose statuses (skill name lists, multi-line, etc.)
-    if (value.length > 40) continue;
-    segments.push(theme.fg("dim", value));
-  }
-
-  const line = segments.join(sep);
-  return truncateToWidth(line, width);
-}
-
-/** Build the right-side footer segment: token usage + model + context %. */
-function buildModelLine(ctx: any, theme: { fg: (color: string, text: string) => string }, state: FooterState, piApi: ExtensionAPI): string {
-  const parts: string[] = [];
-
-  const fmt = (n: number) => (n < 1000 ? `${n}` : `${(n / 1000).toFixed(1)}k`);
-  const fmtWindow = (n: number): string => {
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-    if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
-    return `${n}`;
-  };
-  const fmtThinking = (level: string): string => {
-    const map: Record<string, string> = {
-      minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh",
-    };
-    return map[level] ?? level;
-  };
-
-  // ── Token usage (from accumulated totals) ───────────────────────
-  if (state.totalInputTokens > 0 || state.totalOutputTokens > 0) {
-    parts.push(theme.fg("dim", `↑${fmt(state.totalInputTokens)} ↓${fmt(state.totalOutputTokens)}`));
-  }
-
-  // ── Model name ─────────────────────────────────────────────────────
-  const modelId = state.modelId;
-  const provider = state.modelProvider;
-  if (modelId) {
-    let short = modelId;
-    // Drop date suffix from model ID
-    short = short.replace(/-\d{8,}$/, "").replace(/-+$/g, "");
-    // For custom providers, include prefix; for built-in, strip vendor
-    if (!provider || provider === "anthropic" || provider === "openai" || provider === "google") {
-      short = short.replace(/^(claude-|gpt-|gemini-)/, "");
-    } else if (provider) {
-      short = `${provider}/${short}`;
-    }
-    if (short) {
-      // Try state first, then pi API as fallback
-      let tl = state.thinkingLevel;
-      if (tl === "off" || !tl) {
-        try {
-          const ctxTl = piApi.getThinkingLevel();
-          if (ctxTl && ctxTl !== "off") tl = ctxTl;
-        } catch {}
-      }
-      const tlLabel = (!tl || tl === "off") ? "" : ` ${fmtThinking(tl)}`;
-      parts.push(theme.fg("dim", short + tlLabel));
-    }
-  }
-
-  // ── Context usage % ─────────────────────────────────────────────────
-  try {
-    const usage = ctx.getContextUsage?.();
-    const ctxWindow = ctx.model?.contextWindow ?? 200000;
-    if (usage?.tokens && ctxWindow > 0) {
-      const pct = Math.round((usage.tokens / ctxWindow) * 100);
-      const color = pct > 80 ? "warning" : pct > 60 ? "muted" : "dim";
-      const total = fmtWindow(ctxWindow);
-      parts.push(theme.fg(color, `${pct}%/${total}`));
-    }
-  } catch { /* context usage may not be available */ }
-
-  return parts.join(" ");
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Extension Entry Point
 // ═══════════════════════════════════════════════════════════════════════════
@@ -204,18 +70,12 @@ export default function (pi: ExtensionAPI) {
     projectInfo: null,
     qualityGateEnabled: true,
     lastCheckResult: null,
-    thinkingLevel: "off",
-    modelId: "",
-    modelProvider: "",
     skillsStatus: "",
-    totalInputTokens: 0,
-    totalOutputTokens: 0,
     turnsSinceCheck: 0,
   };
 
   const filesChangedThisTurn = new Set<string>();
-  let tuiRef: any = null; // captured from footer factory for manual re-render
-  let footerCtx: any = null; // refreshed ctx for model/token info in footer
+  let tuiRef: any = null; // captured by widget factory for refreshFooter() to trigger re-render
 
   // ── Register Tools ─────────────────────────────────────────────────────
   registerAllTools(pi);
@@ -234,12 +94,6 @@ export default function (pi: ExtensionAPI) {
         lastCheckResult: state.lastCheckResult,
       });
     }
-    // Persist accumulated token totals — they live in-memory only and would
-    // otherwise reset to 0 after compaction, showing a misleading ↑0 ↓0.
-    pi.appendEntry("webdev-harness-tokens", {
-      totalInputTokens: state.totalInputTokens,
-      totalOutputTokens: state.totalOutputTokens,
-    });
     // Custom compaction instructions: preserve project context
     const info = state.projectInfo;
     if (info) {
@@ -274,13 +128,6 @@ export default function (pi: ExtensionAPI) {
         const saved = (entry.data as any)?.lastCheckResult;
         if (saved) state.lastCheckResult = saved;
       }
-      // Restore token totals so the footer keeps counting past a compaction.
-      // Last entry wins (accumulation is monotonic within a session).
-      if (entry.type === "custom" && entry.customType === "webdev-harness-tokens") {
-        const t = entry.data as any;
-        if (typeof t?.totalInputTokens === "number") state.totalInputTokens = t.totalInputTokens;
-        if (typeof t?.totalOutputTokens === "number") state.totalOutputTokens = t.totalOutputTokens;
-      }
     }
 
     // Install themed footer
@@ -297,63 +144,88 @@ export default function (pi: ExtensionAPI) {
     filesChangedThisTurn.clear();
   });
 
-  // ── Track thinking level changes ────────────────────────────────────
-  pi.on("thinking_level_select", async (event, _ctx) => {
-    state.thinkingLevel = event.level ?? "off";
-    refreshFooter();
-  });
-
-  // ── Track model changes ─────────────────────────────────────────────
-  pi.on("model_select", async (event, _ctx) => {
-    state.modelId = event.model?.id ?? "";
-    state.modelProvider = event.model?.provider ?? "";
-    // Thinking level may change with model
-    try { state.thinkingLevel = pi.getThinkingLevel(); } catch {}
-    refreshFooter();
-  });
-
   // ═══════════════════════════════════════════════════════════════════════
   // Footer Installation
   // ═══════════════════════════════════════════════════════════════════════
 
+  // ── Status Line Installation ────────────────────────────────────────────
+  //
+  // We register a widget below the editor (Pattern 5: "Widgets Above/Below Editor")
+  // instead of `ctx.ui.setFooter()`. setFooter() replaces the entire footer — last
+  // writer wins — so it clobbers any other extension's footer or the user's. A
+  // widget slot is dedicated: it renders on its own line, leaving the system
+  // footer (and any other extension widgets) alone.
+
   function installFooter(ctx: any) {
-    footerCtx = ctx; // initial capture, refreshed on before_agent_start
+    ctx.ui.setWidget(
+      "webdev-harness-status",
+      (tui: any, theme: any) => {
+        // Cache so repeated renders at the same width are free; invalidate() clears
+        // it on theme changes, refreshFooter() doesn't need to (state reads fresh).
+        let cachedWidth: number | undefined;
+        let cachedLine: string | undefined;
+        tuiRef = tui; // for `refreshFooter()` outside the factory
 
-    // Capture model + thinking level immediately (available on fresh start)
-    if (!state.modelId && ctx.model) {
-      state.modelId = ctx.model.id ?? "";
-      state.modelProvider = ctx.model.provider ?? "";
-      // Read thinking level from pi API directly
-      try { state.thinkingLevel = pi.getThinkingLevel(); } catch {}
-    }
+        return {
+          render(width: number): string[] {
+            if (cachedLine && cachedWidth === width) return [cachedLine];
 
-    ctx.ui.setFooter((tui: any, theme: any, footerData: any) => {
-      tuiRef = tui; // capture for manual refresh
+            const sep = ` ${ICONS.separator} `;
+            const leftSegs: string[] = [];
 
-      // React to git branch changes
-      const unsub = footerData.onBranchChange(async () => {
-        state.projectInfo = await getProjectInfoAsync(state.projectInfo?.root ?? process.cwd(), { force: true });
-        tui.requestRender();
-      });
+            // ── Project name + stack + git branch ─────────────────────────
+            const info = state.projectInfo;
+            if (info) {
+              leftSegs.push(theme.fg("accent", info.name));
+              const badges = buildStackBadges(info);
+              if (badges) leftSegs.push(theme.fg("dim", badges));
+              if (info.git.branch && info.git.branch !== "unknown") {
+                let dirty = "";
+                if (info.git.hasChanges) {
+                  const g = info.git;
+                  const counts = [
+                    g.stagedCount ? `${g.stagedCount}S` : "",
+                    g.unstagedCount ? `${g.unstagedCount}U` : "",
+                    g.untrackedCount ? `${g.untrackedCount}??` : "",
+                  ].filter(Boolean).join("/");
+                  dirty = ` ${theme.fg("warning", ICONS.gitDirty)}${counts ? ` ${counts}` : ""}`;
+                }
+                leftSegs.push(theme.fg("dim", `${ICONS.git} ${info.git.branch}${dirty}`));
+              }
+            }
 
-      return {
-        dispose: unsub,
-        invalidate() {},
-        render(width: number): string[] {
-          const extStatuses: ReadonlyMap<string, string> =
-            footerData.getExtensionStatuses?.() ?? new Map();
+            // ── Quality gate / last check ────────────────────────────────────
+            if (state.qualityGateEnabled) {
+              leftSegs.push(theme.fg("success", ICONS.gateOn));
+            }
+            if (state.lastCheckResult) {
+              const r = state.lastCheckResult;
+              if (r.allPassed) {
+                leftSegs.push(theme.fg("success", `${ICONS.checkPass}${r.total}`));
+              } else {
+                leftSegs.push(theme.fg("error", `${ICONS.checkFail}${r.failed}/${r.total}`));
+              }
+            }
 
-          const left = buildFooterLine(state, extStatuses, theme, width);
-          const right = buildModelLine(footerCtx, theme, state, pi);
+            // ── Skills status (pushed in via EVT_SKILLS_CHANGED) ─────────────
+            if (state.skillsStatus) {
+              leftSegs.push(theme.fg("dim", state.skillsStatus));
+            }
 
-          // Pad between left (project) and right (model/tokens)
-          const leftW = visibleWidth(left);
-          const rightW = visibleWidth(right);
-          const pad = " ".repeat(Math.max(1, width - leftW - rightW));
-          return [truncateToWidth(left + pad + right, width)];
-        },
-      };
-    });
+            const line = truncateToWidth(leftSegs.join(sep), width);
+
+            cachedWidth = width;
+            cachedLine = line;
+            return [line];
+          },
+          invalidate() {
+            cachedWidth = undefined;
+            cachedLine = undefined;
+          },
+        };
+      },
+      { placement: "belowEditor" },
+    );
   }
 
   /** Trigger a manual footer re-render after state changes. */
@@ -367,15 +239,6 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("before_agent_start", async (_event, ctx) => {
     filesChangedThisTurn.clear();
-    footerCtx = ctx; // refresh — model is definitely available now
-
-    // Capture model info if not already set (initial model may not fire model_select)
-    if (!state.modelId && ctx.model) {
-      state.modelId = ctx.model.id ?? "";
-      state.modelProvider = ctx.model.provider ?? "";
-      try { state.thinkingLevel = pi.getThinkingLevel(); } catch {}
-    }
-    refreshFooter();
 
     // Refresh project info (async — non-blocking)
     state.projectInfo = await getProjectInfoAsync(ctx.cwd);
@@ -450,17 +313,6 @@ export default function (pi: ExtensionAPI) {
     });
 
     return { messages: pruned };
-  });
-
-  // ── Accumulate token totals for footer ─────────────────────────────
-  // Instead of scanning the entire branch on every render, track totals
-  // incrementally as assistant messages finalize.
-  pi.on("message_end", async (event, _ctx) => {
-    if (event.message.role !== "assistant") return;
-    const usage = (event.message as any).usage;
-    if (usage?.input) state.totalInputTokens += usage.input;
-    if (usage?.output) state.totalOutputTokens += usage.output;
-    refreshFooter();
   });
 
   pi.on("turn_end", async (_event, ctx) => {

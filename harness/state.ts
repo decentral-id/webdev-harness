@@ -14,12 +14,7 @@ export interface FooterState {
   projectInfo: ProjectInfo | null;
   qualityGateEnabled: boolean;
   lastCheckResult: { allPassed: boolean; total: number; failed: number } | null;
-  thinkingLevel: string;
-  modelId: string;
-  modelProvider: string;
   skillsStatus: string;
-  totalInputTokens: number;
-  totalOutputTokens: number;
   turnsSinceCheck: number;
 }
 
