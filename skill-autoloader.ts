@@ -23,10 +23,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-
-/** Emitted by skill-autoloader when it loads/suppresses skills.
- *  Harness listens to update footer status. */
-const EVT_SKILLS_CHANGED = "skill-autoloader:skills-changed";
+import { EVT_SKILLS_CHANGED } from "./harness/events";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
