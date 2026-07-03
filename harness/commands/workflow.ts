@@ -42,6 +42,7 @@ export function registerWorkflow({ pi, state }: CommandDeps): void {
         `  ◆ \`/scaffold <Name>\` — Create a new Svelte 5 component`,
         `  ${ICONS.git} \`/commit\` — Smart commit: stage + generate message + commit`,
         `  ${ICONS.git} \`/review\` — Code review: checks + diff + PR summary`,
+        `  ${ICONS.git} \`/diff [path]\` — Show staged + unstaged diff`,
         `  ${ICONS.git} \`/done\` — Show task status (does NOT run checks)`,
         `  ${ICONS.gateOn} \`/workflow off\` — Disable quality gate`,
         `  ${ICONS.gateOff} \`/workflow on\` — Re-enable quality gate`,

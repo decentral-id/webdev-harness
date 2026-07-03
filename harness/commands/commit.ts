@@ -1,4 +1,4 @@
-import { getProjectInfoAsync } from "../project";
+import { getProjectInfoAsync, clearProjectInfoCache } from "../project";
 import { ICONS, type CommandDeps } from "../state";
 
 /** /commit — stage, generate a conventional commit message, and commit. */
@@ -73,7 +73,16 @@ export function registerCommit({ pi, state, refreshFooter }: CommandDeps): void 
         if (st.startsWith("A")) addedFiles.add(path);
       }
 
-      const commitMsg = generateCommitMessage(diffFiles, addedFiles);
+      // First ~200 lines of the staged diff — enough to spot the salient
+      // symbol / guard without loading a huge patch into memory.
+      let diffContent = "";
+      try {
+        diffContent = execSync("git diff --cached", {
+          cwd: info.root, encoding: "utf-8", timeout: 5000, maxBuffer: 5 * 1024 * 1024,
+        }).split("\n").slice(0, 200).join("\n");
+      } catch { /* diff optional — generator falls back to file counts */ }
+
+      const commitMsg = generateCommitMessage(diffFiles, addedFiles, diffContent);
 
       const preview = [
         "### Changes to commit",
@@ -97,6 +106,9 @@ export function registerCommit({ pi, state, refreshFooter }: CommandDeps): void 
         });
         if (commit.code === 0) {
           ctx.ui.notify(`${ICONS.checkPass} Committed!\n${(commit.stdout || "").trim()}`, "info");
+          // Drop the cached snapshot so the forced refresh rebuilds git counts
+          // from scratch — a plain force refresh can still race the TTL window.
+          clearProjectInfoCache();
           state.projectInfo = await getProjectInfoAsync(info.root, { force: true });
           refreshFooter();
         } else {
@@ -116,6 +128,7 @@ export function registerCommit({ pi, state, refreshFooter }: CommandDeps): void 
 export function generateCommitMessage(
   files: string[],
   addedFiles: Set<string> = new Set(),
+  diff: string = "",
 ): string {
   // Determine type from file changes
   let type = "chore";
@@ -179,19 +192,68 @@ export function generateCommitMessage(
     }
   }
 
-  // Build description from file count + types
-  const descParts: string[] = [];
-  const componentCount = files.filter((f) => f.endsWith(".svelte")).length;
-  const tsCount = files.filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).length;
-  const testCount = files.filter((f) => /\.(test|spec)\.(ts|js)$/.test(f)).length;
+  // ── Diff-aware refinement ────────────────────────────────────────────
+  // Look at the added lines to (a) reclassify guard/validation work as a fix
+  // and (b) name the salient symbol so the subject beats a bare file count.
+  const addedLines = diff
+    .split("\n")
+    .filter((l) => l.startsWith("+") && !l.startsWith("+++"));
+  const addedText = addedLines.join("\n");
 
-  if (componentCount > 0) descParts.push(`${componentCount} component${componentCount > 1 ? "s" : ""}`);
-  if (tsCount > 0) descParts.push(`${tsCount} module${tsCount > 1 ? "s" : ""}`);
-  if (testCount > 0) descParts.push(`${testCount} test${testCount > 1 ? "s" : ""}`);
+  const guardAdded =
+    /\b(throw|catch|guard|invalid|validate|fallback|sanitiz|assert)\b/i.test(addedText) ||
+    /if\s*\(\s*!/.test(addedText) ||
+    /[=!]==\s*(null|undefined)|\?\?/.test(addedText);
 
-  const description = descParts.length > 0
-    ? `update ${descParts.join(", ")}`
-    : `update ${files.length} file${files.length > 1 ? "s" : ""}`;
+  // A guard/validation change on existing files is a fix, not a feat — but a
+  // genuinely new file/route stays a feature.
+  if (guardAdded && newFiles.length === 0 && newRoutes.length === 0 &&
+      type !== "test" && type !== "docs" && type !== "style") {
+    type = "fix";
+  }
+
+  // Pull symbol names out of the added lines (functions, arrow consts, classes).
+  const symbols: string[] = [];
+  for (const l of addedLines) {
+    let m: RegExpMatchArray | null;
+    if ((m = l.match(/(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/))) symbols.push(m[1]);
+    else if ((m = l.match(/(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>/))) symbols.push(m[1]);
+    else if ((m = l.match(/(?:export\s+)?class\s+([A-Za-z_$][\w$]*)/))) symbols.push(m[1]);
+  }
+  const uniqSym = [...new Set(symbols)].filter((s) => s.length > 2);
+
+  // Route/page name from a new route file (src/routes/checkout/+page.svelte → checkout).
+  const routeName = (() => {
+    for (const f of newRoutes) {
+      const seg = f.split("/routes/")[1]?.split("/").filter((s) => s && !s.startsWith("+"))[0];
+      if (seg) return seg;
+    }
+    return "";
+  })();
+
+  const verb = type === "fix" ? (guardAdded ? "guard" : "fix")
+    : type === "refactor" ? "refactor"
+      : type === "feat" ? "add"
+        : "update";
+
+  let description: string;
+  if (routeName) {
+    description = `add ${routeName} route`;
+  } else if (uniqSym.length > 0) {
+    description = `${verb} ${uniqSym.slice(0, 2).join(", ")}`;
+  } else {
+    // Fallback: file-count summary (original behavior).
+    const descParts: string[] = [];
+    const componentCount = files.filter((f) => f.endsWith(".svelte")).length;
+    const tsCount = files.filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).length;
+    const testCount = files.filter((f) => /\.(test|spec)\.(ts|js)$/.test(f)).length;
+    if (componentCount > 0) descParts.push(`${componentCount} component${componentCount > 1 ? "s" : ""}`);
+    if (tsCount > 0) descParts.push(`${tsCount} module${tsCount > 1 ? "s" : ""}`);
+    if (testCount > 0) descParts.push(`${testCount} test${testCount > 1 ? "s" : ""}`);
+    description = descParts.length > 0
+      ? `update ${descParts.join(", ")}`
+      : `update ${files.length} file${files.length > 1 ? "s" : ""}`;
+  }
 
   return scope
     ? `${type}(${scope}): ${description}`

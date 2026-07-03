@@ -1,6 +1,66 @@
 import { getProjectInfoAsync } from "../project";
 import { ICONS, type CommandDeps } from "../state";
 
+/** Infer the component kind from its name so /scaffold Layout gets a layout. */
+function inferType(name: string): "component" | "page" | "layout" {
+  if (/^\+?layout$/i.test(name) || /Layout$/.test(name)) return "layout";
+  if (/^\+?page$/i.test(name) || /Page$/.test(name)) return "page";
+  return "component";
+}
+
+/** Build idiomatic Svelte source. Svelte 5 gets runes ($props, {@render}); an
+ *  older project falls back to the plain script block. */
+function buildComponentSource(name: string, svelteVersion: number): string {
+  const type = inferType(name);
+
+  if (svelteVersion >= 5) {
+    if (type === "layout") {
+      return `<script lang="ts">
+  let { children }: { children: import("svelte").Snippet } = $props();
+</script>
+
+<div class="min-h-screen">
+  <main class="mx-auto max-w-5xl px-4 py-6">
+    {@render children?.()}
+  </main>
+</div>
+`;
+    }
+    if (type === "page") {
+      return `<svelte:head>
+  <title>${name}</title>
+</svelte:head>
+
+<div class="mx-auto max-w-4xl px-4 py-8">
+  <h1 class="text-2xl font-bold">${name}</h1>
+</div>
+`;
+    }
+    return `<script lang="ts">
+  interface Props {
+    // add props here
+  }
+
+  let {}: Props = $props();
+</script>
+
+<div class="rounded-lg border bg-card p-4">
+  <h3 class="text-lg font-semibold">${name}</h3>
+</div>
+`;
+  }
+
+  // Svelte 4 fallback — no runes.
+  return `<script lang="ts">
+
+</script>
+
+<div class="rounded-lg border bg-card p-4">
+  <h3 class="text-lg font-semibold">${name}</h3>
+</div>
+`;
+}
+
 /** /scaffold — create a new Svelte 5 component. */
 export function registerScaffold({ pi, state }: CommandDeps): void {
   pi.registerCommand("scaffold", {
@@ -70,16 +130,7 @@ export function registerScaffold({ pi, state }: CommandDeps): void {
 
       mkdirSync(fullDir, { recursive: true });
 
-      const template = `<script lang="ts">
-
-</script>
-
-<div class="rounded-lg border bg-card p-4">
-  <h3 class="text-lg font-semibold">${name}</h3>
-</div>
-`;
-
-      writeFileSync(fullPath, template, "utf-8");
+      writeFileSync(fullPath, buildComponentSource(name, info?.stack.svelteVersion ?? 5), "utf-8");
 
       const relPath = join(targetPath, `${name}.svelte`);
       ctx.ui.notify(`${ICONS.checkPass} Created ${relPath}`, "info");

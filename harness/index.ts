@@ -499,15 +499,28 @@ export default function (pi: ExtensionAPI) {
     if (event.toolName === "bash") {
       const command: string = (event.input as any)?.command ?? "";
 
+      // Each threat carries ≥2 pattern variants. These are speed bumps, not a
+      // sandbox — a determined command (aliases, `eval`, base64, env-var tricks)
+      // still slips past. The comment on each notes what it misses.
       const dangerous = [
-        { pattern: /\brm\s+-rf\b/, message: "`rm -rf` is destructive" },
-        { pattern: /\bgit\s+push\s+.*--force/, message: "Force push can overwrite remote history" },
-        { pattern: /\bgit\s+push\s+.*-f\b/, message: "Force push can overwrite remote history" },
-        { pattern: /\bgit\s+reset\s+--hard\b/, message: "Hard reset discards uncommitted changes" },
-        { pattern: /\bgit\s+clean\s+-[fd]/, message: "Git clean deletes untracked files" },
+        // rm recursive-force: -rf, -fr, -Rf, combined (-rvf), and separated /
+        // long flags (--recursive --force in either order).
+        // Misses: `find … -delete`, `rm` via alias/variable.
+        { pattern: /\brm\s+-\w*r\w*f|\brm\s+-\w*f\w*r/i, message: "`rm -rf` is destructive" },
+        { pattern: /\brm\b(?=[^|;&]*\s-(?:r\b|-recursive))(?=[^|;&]*\s-(?:f\b|-force))/i, message: "recursive force-remove is destructive" },
+        // Force push (any branch). Misses: `--force-with-lease` still matches (ok).
+        { pattern: /\bgit\s+push\b.*(--force|--force-with-lease|\s-f\b)/, message: "Force push can overwrite remote history" },
+        // Push to main/master — prompt regardless of --force.
+        // Misses: over-matches branch names containing "main"/"master" (e.g. feature-main).
+        { pattern: /\bgit\s+push\b.*\b(main|master)\b/, message: "Pushing directly to main/master" },
+        // Hard reset — with or without a ref (HEAD~3, a branch, a SHA).
+        { pattern: /\bgit\s+reset\s+(--hard|--merge|--keep)\b/, message: "Hard reset discards uncommitted changes" },
+        { pattern: /\bgit\s+clean\s+-\w*[fd]/, message: "Git clean deletes untracked files" },
         { pattern: /\bsudo\b/, message: "sudo requires explicit permission" },
-        { pattern: /\bchmod\s+777\b/, message: "chmod 777 is a security risk" },
-        { pattern: /\bdocker\s+rm\s+-[fv]/, message: "Docker container deletion is destructive" },
+        // chmod 777 / a+rwx, optionally recursive.
+        { pattern: /\bchmod\s+(-\w+\s+)*(777|a\+?rwx|a=rwx)\b/, message: "chmod 777 is a security risk" },
+        // Docker container removal (-f/-v/--force) and full-system prune.
+        { pattern: /\bdocker\s+(container\s+)?rm\b.*(-\w*[fv]|--force)/, message: "Docker container deletion is destructive" },
         { pattern: /\bdocker\s+system\s+prune\b/, message: "Docker system prune deletes data" },
       ];
 

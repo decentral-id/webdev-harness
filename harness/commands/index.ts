@@ -6,6 +6,7 @@ import { registerScaffold } from "./scaffold";
 import { registerDone } from "./done";
 import { registerCommit } from "./commit";
 import { registerReview } from "./review";
+import { registerDiff } from "./diff";
 
 export function registerCommands(deps: CommandDeps): void {
   registerWorkflow(deps);
@@ -14,4 +15,5 @@ export function registerCommands(deps: CommandDeps): void {
   registerDone(deps);
   registerCommit(deps);
   registerReview(deps);
+  registerDiff(deps);
 }
