@@ -23,7 +23,7 @@ webdev-harness/              — Pi package + git repo (single, self-contained)
 ├── package.json             — pi manifest: extensions = ["./harness", "./skill-autoloader.ts"]
 ├── harness/
 │   ├── index.ts             — Entry: events, footer, commands, danger guards
-│   ├── tools.ts             — LLM-callable tools (5 tools)
+│   ├── tools.ts             — LLM-callable tools (4 tools)
 │   └── project.ts           — Project detection: stack, git, package manager, monorepo
 ├── skill-autoloader.ts      — Second extension: context-aware skill loading
 ├── skill-autoloader.md      — Auto-loader docs
@@ -45,7 +45,7 @@ otofeeds · SvelteKit 5 Tailwind shadcn bits-ui · ⎇ main ✦ · 🛡 · ✓3 
 | `🛡` | Quality gate enabled |
 | `✓3` / `✗2/3` | Last quality check result (success/error) |
 | `ON ✓5` | Skill autoloader: 5 loaded |
-| `↑21k ↓120` | Total input/output tokens |
+| `↑21k ↓120` | Total input/output tokens (accumulated) |
 | `sonnet-4` | Short model name |
 | `2%/1M` | Context window usage (color-coded: dim ≤60%, muted 61-80%, warning >80%) |
 
@@ -69,7 +69,7 @@ Auto-detects from `package.json` + filesystem:
 **Deployment:**
 - Juno (@junobuild/core, juno.config.*)
 - Cloudflare (adapter-cloudflare, wrangler.toml, @cloudflare/workers-types)
-- Vercel (adapter-vercel, vercel.json)
+- Vercel (adapter-vercel, vercel.json) — uses `▸` icon
 - Netlify (adapter-netlify, netlify.toml)
 
 **Language fallback:**
@@ -100,11 +100,10 @@ If no root `package.json` exists, scans subdirectories (depth 2) for package.jso
 
 | Tool | What it does |
 |------|-------------|
-| `get_project_context` | Load AGENTS.md + CONTEXT.md + TODO.md + stack summary |
-| `scaffold_svelte_component` | Create Svelte 5 component with TypeScript + Tailwind. Supports page, layout, and component types with props |
-| `check_tailwind_classes` | Validate Tailwind classes. Reads **both** v3 (`tailwind.config.*`) and v4 (CSS `@theme` / `@plugin`) config; flags only design tokens that aren't actually defined |
+| `get_project_context` | Load project stack summary + context files (AGENTS.md, CONTEXT.md, TODO.md) on demand |
+| `scaffold_svelte_component` | Create Svelte 5 component with TypeScript + Tailwind runes. Supports page, layout, and component types with props |
 | `explain_type_errors` | Parse TypeScript compiler errors into plain English. Maps 30+ TS error codes to actionable explanations |
-| `organize_imports` | Report possibly-unused imports (heuristic). `fix: true` delegates to the project's `eslint --fix` — never deletes import lines itself |
+| `organize_imports` | Find and fix unused imports via project's configured lint command |
 
 ## Smart Commit (`/commit`)
 
@@ -148,18 +147,16 @@ Unknown codes get a generic explanation based on the error message pattern, plus
 ## Quality Pipeline
 
 `/check` and `/review` share **one** async runner
-(`runChecks` in `tools.ts`) so the logic lives in a single place. Checks run via
+(`runChecks` in `tools.ts`) so the check logic lives in a single place. Checks run via
 a promisified `exec` — a 120s check no longer blocks the event loop or freezes
 the TUI.
 
 Order:
 
 1. **typecheck** — project-specific command (SvelteKit: `svelte-check`, TS: `tsc --noEmit`)
-2. **lint** — `pnpm run lint` (or npm/yarn/bun)
-3. **format** — `pnpm run format --check`, falling back to `prettier --check`.
-   Unformatted code now **fails** the check (the previous `|| echo` fallback that
-   silently reported success was removed).
-4. **test** (opt-in) — `pnpm run test`
+2. **lint** — `{packageManager} run lint`
+3. **format** — `{packageManager} run format --check`
+4. **test** (opt-in) — `{packageManager} run test`
 
 When a check runs (from a slash command or `turn_end` quality gate), results
 update the footer status line, so the `✓3` / `✗1/3` badge stays current.
@@ -188,43 +185,29 @@ Blocks these operations with a confirmation dialog:
 
 After the agent edits `.ts`/`.svelte`/`.css` files:
 - Shows changed files in a widget
-- Sends a steer message suggesting `run_quality_pipeline`
+- Suggests running `/check` only for substantial changes (3+ files or route/lib changes)
 - Can be disabled with `/workflow off`
 
-## Context Injection
+## Context Handling
 
-On each project-related prompt the harness conditionally appends context to the
-system prompt:
+**AGENTS.md** — Pi auto-loads at startup (global `~/.pi/agent/` + parent dirs + cwd). No injection.
 
-- **AGENTS.md** — *not* injected. Pi already auto-loads `AGENTS.md` at startup
-  (global `~/.pi/agent/` + parent dirs + cwd). Re-injecting it would duplicate the
-  whole file in context every turn.
-- **CONTEXT.md** — injected for architecture/structure prompts (or long prompts).
-- **TODO.md** — injected for planning/roadmap prompts.
+**CONTEXT.md** and **TODO.md** — Available on demand via `get_project_context` or the model can `read` them directly.
 
-`get_project_context` still loads all of these on demand.
+**Token tracking** — Input/output tokens are accumulated via `message_end` events for O(1) footer updates.
 
-## Performance
+## Compaction
 
-- `getProjectInfo` is memoized by project root with a 3s TTL, so the many
-  per-turn / per-tool / per-command calls collapse to one fs+git scan. State-
-  changing events (session start, branch switch, commit) bypass the cache with
-  `{ force: true }` to stay fresh.
-- The quality pipeline runs async (see above), so checks never block the TUI.
+Custom compaction instructions preserve project context (name, stack, git branch, last check result) across session compaction.
 
 ## Skill Auto-Loader
 
 The package's second extension (`skill-autoloader.ts`). Detects what you're
 working on — prompt keywords, file types, `package.json` deps — and injects
 instructions telling the model to read the relevant `SKILL.md` before editing.
-Each skill is injected at most once per session (token-aware). See
+Skills are injected at most once per session (token-aware). See
 [`skill-autoloader.md`](./skill-autoloader.md) for the trigger table and the
 `/skills` / `/skill-autoloader` commands.
-
-The two extensions cooperate: the harness loads project **context** files, the
-auto-loader loads **skill** files, and the harness footer renders the
-auto-loader's compact `ON ✓5` status. They share a TTL-cached `package.json`
-read so the per-turn fs work stays at one scan each.
 
 ## Development
 
